@@ -42,20 +42,42 @@ def get_coin_decimals(coin: str) -> int:
     return 1
 
 
+def format_hl_price(price: float) -> float:
+    """Formats prices to 5 significant figures (Hyperliquid's tick size standard)."""
+    return float(f"{price:.5g}")
+
+
+def cancel_open_orders_for_coin(coin: str):
+    """Cancels any lingering TP or SL orders on Hyperliquid when a trade closes."""
+    try:
+        open_orders = info.open_orders(MAIN_ADDRESS)
+        for order in open_orders:
+            if order.get("coin") == coin:
+                exchange.cancel(coin, order["oid"])
+    except Exception as e:
+        print(f"Error cancelling open orders for {coin}:", e)
+
+
 async def execute_trade_task(data: dict):
     try:
         coin = data["coin"].upper()
         position = data["position"].lower()
         usd_amount = float(data["usd_amount"])
+        tp_percent = float(data.get("tp_percent", 0))
+        sl_percent = float(data.get("sl_percent", 0))
 
-        # 1. Close position when TradingView goes flat (TP or SL hit)
+        # 1. Close position & clean up leftover TP/SL orders when TradingView goes flat
         if position == "flat":
+            cancel_open_orders_for_coin(coin)
             result = exchange.market_close(coin)
             status_text = result.get("status", "ok") if isinstance(result, dict) else "ok"
-            await send_telegram(f"✅ CLOSED {coin} position\nHyperliquid status: {status_text}")
+            await send_telegram(f"✅ CLOSED {coin} & cleared orders\nHyperliquid status: {status_text}")
             return
 
         # 2. Calculate $12 coin size and open Long or Short
+        cancel_open_orders_for_coin(coin)
+        exchange.market_close(coin)
+
         all_mids = info.all_mids()
         live_price = float(all_mids[coin])
         decimals = get_coin_decimals(coin)
@@ -64,14 +86,43 @@ async def execute_trade_task(data: dict):
         if size * live_price < 10.2:
             size = round(10.5 / live_price, decimals)
 
-        exchange.market_close(coin)
         is_buy = (position == "long")
         result = exchange.market_open(coin, is_buy, size, None, 0.01)
+
+        # Use actual fill price if available, otherwise fall back to mid price
+        entry_price = live_price
+        try:
+            statuses = result["response"]["data"]["statuses"]
+            if statuses and "filled" in statuses[0]:
+                entry_price = float(statuses[0]["filled"]["avgPx"])
+        except Exception:
+            pass
+
+        tp_text = "None"
+        sl_text = "None"
+
+        # 3. Place Native Take-Profit Order on Hyperliquid
+        if tp_percent > 0:
+            raw_tp = entry_price * (1 + tp_percent / 100) if is_buy else entry_price * (1 - tp_percent / 100)
+            tp_price = format_hl_price(raw_tp)
+            tp_order_type = {"trigger": {"triggerPx": tp_price, "isMarket": True, "tpsl": "tp"}}
+            exchange.order(coin, not is_buy, size, tp_price, tp_order_type, reduce_only=True)
+            tp_text = f"${tp_price} (+{tp_percent}%)"
+
+        # 4. Place Native Stop-Loss Order on Hyperliquid
+        if sl_percent > 0:
+            raw_sl = entry_price * (1 - sl_percent / 100) if is_buy else entry_price * (1 + sl_percent / 100)
+            sl_price = format_hl_price(raw_sl)
+            sl_order_type = {"trigger": {"triggerPx": sl_price, "isMarket": True, "tpsl": "sl"}}
+            exchange.order(coin, not is_buy, size, sl_price, sl_order_type, reduce_only=True)
+            sl_text = f"${sl_price} (-{sl_percent}%)"
 
         msg = (
             f"🚀 OPENED {position.upper()} {coin}\n"
             f"Size: {size} {coin} (~${usd_amount})\n"
-            f"Price: ${live_price}"
+            f"Fill Price: ${entry_price}\n"
+            f"🎯 Native TP: {tp_text}\n"
+            f"🛑 Native SL: {sl_text}"
         )
         print(msg)
         await send_telegram(msg)
@@ -84,7 +135,7 @@ async def execute_trade_task(data: dict):
 
 @app.get("/")
 def health_check():
-    return {"status": "Bot is awake and running with Telegram"}
+    return {"status": "Bot is awake and running with Native TP/SL"}
 
 
 @app.post("/webhook")
@@ -97,3 +148,4 @@ async def tradingview_webhook(request: Request, background_tasks: BackgroundTask
 
     background_tasks.add_task(execute_trade_task, data)
     return {"status": "received"}
+
