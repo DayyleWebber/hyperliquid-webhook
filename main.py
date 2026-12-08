@@ -14,7 +14,6 @@ app = FastAPI()
 SECRET_PASSPHRASE = os.environ["WEBHOOK_SECRET"]
 MAIN_ADDRESS = os.environ["HL_MAIN_ADDRESS"]
 API_PRIVATE_KEY = os.environ["HL_API_PRIVATE_KEY"]
-
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 API_EXPIRY_STR = os.environ.get("API_EXPIRY_DATE", "2027-06-06")
@@ -31,7 +30,7 @@ OVERRIDE_USD_AMOUNT: float | None = None
 LAST_UPDATE_ID = 0
 UK_TZ = ZoneInfo("Europe/London")
 
-MAIN_MENU_KEYBOARD = {
+MAIN_MENU = {
     "keyboard": [
         [{"text": "📊 Status"}, {"text": "📈 History"}],
         [{"text": "⏸ Pause"}, {"text": "▶️ Resume"}],
@@ -42,89 +41,78 @@ MAIN_MENU_KEYBOARD = {
 }
 
 
-def telegram_api_url(method: str) -> str:
+def tg_url(method: str) -> str:
     return "https://" + "api.telegram.org/bot" + f"{TELEGRAM_BOT_TOKEN}/{method}"
 
 
-async def send_telegram(message: str, include_menu: bool = True):
+async def send_telegram(message: str):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message}
-    if include_menu:
-        payload["reply_markup"] = MAIN_MENU_KEYBOARD
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "reply_markup": MAIN_MENU}
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            await client.post(telegram_api_url("sendMessage"), json=payload)
+            await client.post(tg_url("sendMessage"), json=payload)
     except Exception as e:
         print("Telegram send error:", e)
 
 
 def get_coin_decimals(coin: str) -> int:
-    meta = info.meta()
-    for asset in meta["universe"]:
+    for asset in info.meta()["universe"]:
         if asset["name"] == coin:
             return asset["szDecimals"]
     return 1
 
 
 def round_hl_price(price: float, sz_decimals: int) -> float:
-    max_decimals = max(0, 6 - sz_decimals)
-    return round(float(f"{price:.5g}"), max_decimals)
+    return round(float(f"{price:.5g}"), max(0, 6 - sz_decimals))
 
 
 def cancel_open_orders_for_coin(coin: str):
     try:
-        open_orders = info.open_orders(MAIN_ADDRESS)
-        for order in open_orders:
+        for order in info.open_orders(MAIN_ADDRESS):
             if order.get("coin") == coin:
                 exchange.cancel(coin, order["oid"])
     except Exception as e:
-        print(f"Error cancelling open orders for {coin}:", e)
+        print(f"Cancel error {coin}:", e)
 
 
 def get_days_until_expiry() -> int:
     try:
-        expiry = date.fromisoformat(API_EXPIRY_STR)
-        return (expiry - datetime.now(UK_TZ).date()).days
+        return (date.fromisoformat(API_EXPIRY_STR) - datetime.now(UK_TZ).date()).days
     except Exception:
         return -1
 
 
 def build_status_report(title: str = "📊 BOT STATUS REPORT") -> str:
     state = info.user_state(MAIN_ADDRESS)
-    margin = state.get("marginSummary", {})
-    equity = float(margin.get("accountValue", 0))
+    equity = float(state.get("marginSummary", {}).get("accountValue", 0))
     withdrawable = float(state.get("withdrawable", 0))
 
-    positions_lines = []
+    pos_lines = []
     for item in state.get("assetPositions", []):
         pos = item.get("position", {})
         szi = float(pos.get("szi", 0))
         if szi != 0:
-            coin = pos.get("coin", "?")
             side = "LONG" if szi > 0 else "SHORT"
-            entry_px = float(pos.get("entryPx", 0))
-            upnl = float(pos.get("unrealizedPnl", 0))
-            positions_lines.append(f"• {coin} {side}: {abs(szi)} @ ${entry_px} (uPnL: ${upnl:+.2f})")
+            pos_lines.append(
+                f"• {pos.get('coin')} {side}: {abs(szi)} @ ${float(pos.get('entryPx', 0))} "
+                f"(uPnL: ${float(pos.get('unrealizedPnl', 0)):+.2f})"
+            )
 
-    pos_text = "\n".join(positions_lines) if positions_lines else "• No open positions"
+    pos_text = "\n".join(pos_lines) if pos_lines else "• No open positions"
     days_left = get_days_until_expiry()
     expiry_line = f"{days_left} days left ({API_EXPIRY_STR})" if days_left >= 0 else "Unknown"
     if 0 <= days_left <= 7:
         expiry_line += " ⚠️ RENEW SOON!"
 
-    mode_text = "⏸ PAUSED" if BOT_PAUSED else "🟢 ACTIVE"
-    net_text = "Testnet" if USE_TESTNET else "Mainnet"
-    size_text = f"${OVERRIDE_USD_AMOUNT:.2f} (Telegram override)" if OVERRIDE_USD_AMOUNT else "TradingView JSON default"
+    mode = "⏸ PAUSED" if BOT_PAUSED else "🟢 ACTIVE"
+    net = "Testnet" if USE_TESTNET else "Mainnet"
+    size_txt = f"${OVERRIDE_USD_AMOUNT:.2f} (Telegram override)" if OVERRIDE_USD_AMOUNT else "TradingView JSON default"
 
     return (
-        f"{title}\n"
-        f"State: {mode_text} ({net_text})\n"
-        f"Trade Size: {size_text}\n"
-        f"Account Equity: ${equity:.2f}\n"
-        f"Available Margin: ${withdrawable:.2f}\n\n"
-        f"Open Positions:\n{pos_text}\n\n"
-        f"🔑 API Key Expiry: {expiry_line}"
+        f"{title}\nState: {mode} ({net})\nTrade Size: {size_txt}\n"
+        f"Account Equity: ${equity:.2f}\nAvailable Margin: ${withdrawable:.2f}\n\n"
+        f"Open Positions:\n{pos_text}\n\n🔑 API Key Expiry: {expiry_line}"
     )
 
 
@@ -132,57 +120,44 @@ def build_history_report() -> str:
     fills = info.user_fills(MAIN_ADDRESS)
     if not fills:
         return "📈 RECENT TRADE HISTORY\nNo completed fills found yet."
-
     recent = fills[:10]
-    lines = []
-    total_pnl = 0.0
-    wins = 0
-    closed_count = 0
-
+    lines, total_pnl, wins, closed = [], 0.0, 0, 0
     for f in recent:
-        coin = f.get("coin", "?")
         side = "BUY" if f.get("side") == "B" else "SELL"
-        sz = float(f.get("sz", 0))
-        px = float(f.get("px", 0))
-        pnl = float(f.get("closedPnl", 0))
-        fee = float(f.get("fee", 0))
+        pnl, fee = float(f.get("closedPnl", 0)), float(f.get("fee", 0))
         net = pnl - fee
-
         if pnl != 0:
-            closed_count += 1
+            closed += 1
             total_pnl += net
-            if net > 0:
-                wins += 1
-            lines.append(f"• {coin} {side} {sz} @ ${px} | Net PnL: ${net:+.2f}")
+            wins += 1 if net > 0 else 0
+            lines.append(
+                f"• {f.get('coin')} {side} {float(f.get('sz', 0))} @ ${float(f.get('px', 0))} | Net PnL: ${net:+.2f}"
+            )
         else:
-            lines.append(f"• {coin} {side} {sz} @ ${px} (Entry, fee: -${fee:.2f})")
-
-    win_rate = f"{(wins / closed_count * 100):.0f}%" if closed_count > 0 else "N/A"
+            lines.append(
+                f"• {f.get('coin')} {side} {float(f.get('sz', 0))} @ ${float(f.get('px', 0))} (Entry, fee: -${fee:.2f})"
+            )
+    win_rate = f"{(wins / closed * 100):.0f}%" if closed > 0 else "N/A"
     return (
         f"📈 LAST {len(recent)} FILLS\n"
-        f"Realised Net PnL (shown): ${total_pnl:+.2f} | Win Rate: {win_rate}\n\n"
+        f"Realised Net PnL: ${total_pnl:+.2f} | Win Rate: {win_rate}\n\n"
         + "\n".join(lines)
     )
 
 
 async def close_all_positions() -> str:
     try:
-        open_orders = info.open_orders(MAIN_ADDRESS)
-        for order in open_orders:
+        for order in info.open_orders(MAIN_ADDRESS):
             exchange.cancel(order["coin"], order["oid"])
-
-        state = info.user_state(MAIN_ADDRESS)
-        closed_coins = []
-        for item in state.get("assetPositions", []):
+        closed = []
+        for item in info.user_state(MAIN_ADDRESS).get("assetPositions", []):
             pos = item.get("position", {})
             if float(pos.get("szi", 0)) != 0:
-                coin = pos["coin"]
-                exchange.market_close(coin)
-                closed_coins.append(coin)
-
-        if not closed_coins:
-            return "🚨 Emergency Close-All: No open positions found (all open orders cleared)."
-        return f"🚨 Emergency Close-All executed!\nClosed: {', '.join(closed_coins)}"
+                exchange.market_close(pos["coin"])
+                closed.append(pos["coin"])
+        if closed:
+            return f"🚨 Emergency Close-All executed!\nClosed: {', '.join(closed)}"
+        return "🚨 No open positions found (all open orders cleared)."
     except Exception as e:
         return f"❌ Error during Close-All: {str(e)}"
 
@@ -191,9 +166,7 @@ async def handle_telegram_command(text: str):
     global BOT_PAUSED, OVERRIDE_USD_AMOUNT
     raw = text.strip()
     parts = raw.split()
-    cmd = parts[0].lower()
-
-    button_map = {
+    bmap = {
         "📊 status": "/status",
         "📈 history": "/history",
         "⏸ pause": "/pause",
@@ -201,7 +174,7 @@ async def handle_telegram_command(text: str):
         "📅 report": "/report",
         "🚨 close all": "/closeall",
     }
-    cmd = button_map.get(raw.lower(), cmd)
+    cmd = bmap.get(raw.lower(), parts[0].lower())
 
     if cmd == "/status":
         await send_telegram(build_status_report("📊 LIVE BOT STATUS"))
@@ -211,17 +184,15 @@ async def handle_telegram_command(text: str):
         await send_telegram(build_status_report("📅 08:00 UK ACCOUNT SUMMARY"))
     elif cmd == "/pause":
         BOT_PAUSED = True
-        await send_telegram("⏸ Bot PAUSED. New entries are blocked; exits and native TP/SL remain active.")
+        await send_telegram("⏸ Bot PAUSED. New entries blocked; exits & native TP/SL remain active.")
     elif cmd == "/resume":
         BOT_PAUSED = False
         await send_telegram("🟢 Bot RESUMED. Ready for new TradingView signals.")
     elif cmd == "/closeall":
-        res = await close_all_positions()
-        await send_telegram(res)
+        await send_telegram(await close_all_positions())
     elif cmd == "/size":
         if len(parts) < 2:
-            curr = f"${OVERRIDE_USD_AMOUNT:.2f}" if OVERRIDE_USD_AMOUNT else "TradingView JSON default"
-            await send_telegram(f"Current trade size: {curr}\nUsage: /size 20  or  /size default")
+            await send_telegram("Usage: /size 20  or  /size default")
         elif parts[1].lower() in ("default", "reset", "off"):
             OVERRIDE_USD_AMOUNT = None
             await send_telegram("✅ Trade size reset to TradingView JSON default.")
@@ -232,7 +203,7 @@ async def handle_telegram_command(text: str):
                     await send_telegram("⚠️ Minimum Hyperliquid order size is $10.50.")
                 else:
                     OVERRIDE_USD_AMOUNT = val
-                    await send_telegram(f"✅ Live trade size updated to ${OVERRIDE_USD_AMOUNT:.2f} for all incoming alerts.")
+                    await send_telegram(f"✅ Live trade size updated to ${OVERRIDE_USD_AMOUNT:.2f}.")
             except ValueError:
                 await send_telegram("⚠️ Invalid number. Example: /size 20")
     elif cmd == "/leverage":
@@ -243,19 +214,17 @@ async def handle_telegram_command(text: str):
             try:
                 lev = int(parts[2])
                 res = exchange.update_leverage(lev, coin, is_cross=True)
-                status_str = res.get("status", "ok") if isinstance(res, dict) else "ok"
-                await send_telegram(f"⚙️ Updated {coin} leverage to {lev}x (Cross)\nResponse: {status_str}")
+                status_txt = res.get("status", "ok") if isinstance(res, dict) else "ok"
+                await send_telegram(f"⚙️ Updated {coin} leverage to {lev}x (Cross)\nStatus: {status_txt}")
             except Exception as e:
-                await send_telegram(f"❌ Failed to update leverage for {coin}: {str(e)}")
+                await send_telegram(f"❌ Failed to update leverage: {str(e)}")
     elif cmd in ("/start", "/help"):
         await send_telegram(
-            "🤖 Webberiski Command Centre Ready!\n\n"
+            "🤖 Webberiski Command Centre Ready!\n"
             "Tap a button below or type:\n"
-            "/size 20 — Change USD trade size live\n"
-            "/size default — Use TradingView JSON size\n"
-            "/leverage LINK 3 — Change coin leverage\n"
-            "/history — View last 10 fills & PnL\n"
-            "/status — Equity, positions & API days left"
+            "/size 20 | /size default\n"
+            "/leverage LINK 3\n"
+            "/history | /status"
         )
 
 
@@ -263,13 +232,138 @@ async def telegram_polling_loop():
     global LAST_UPDATE_ID
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
-
     while True:
         try:
             async with httpx.AsyncClient(timeout=35.0) as client:
                 resp = await client.get(
-                    telegram_api_url("getUpdates"),
+                    tg_url("getUpdates"),
                     params={"offset": LAST_UPDATE_ID + 1, "timeout": 25},
                 )
-                data = resp.json()
-                for update in data.get("result", []):
+                for upd in resp.json().get("result", []):
+                    LAST_UPDATE_ID = upd["update_id"]
+                    msg = upd.get("message", {})
+                    if str(msg.get("chat", {}).get("id", "")) == str(TELEGRAM_CHAT_ID) and msg.get("text"):
+                        await handle_telegram_command(msg["text"])
+        except Exception as e:
+            print("Polling error:", e)
+            await asyncio.sleep(5)
+
+
+async def daily_watchdog_loop():
+    last_sent_day = None
+    while True:
+        try:
+            now_uk = datetime.now(UK_TZ)
+            if now_uk.hour == 8 and last_sent_day != now_uk.date():
+                last_sent_day = now_uk.date()
+                await send_telegram(build_status_report("☀️ 08:00 UK DAILY BOT & PNL WATCHDOG"))
+        except Exception as e:
+            print("Watchdog error:", e)
+        await asyncio.sleep(60)
+
+
+@app.on_event("startup")
+async def start_background_services():
+    asyncio.create_task(telegram_polling_loop())
+    asyncio.create_task(daily_watchdog_loop())
+
+
+async def execute_trade_task(data: dict):
+    try:
+        coin = data["coin"].upper()
+        position = data["position"].lower()
+        usd_amount = OVERRIDE_USD_AMOUNT if OVERRIDE_USD_AMOUNT is not None else float(data["usd_amount"])
+        tp_percent = float(data.get("tp_percent", 0))
+        sl_percent = float(data.get("sl_percent", 0))
+
+        if position == "flat":
+            cancel_open_orders_for_coin(coin)
+            result = exchange.market_close(coin)
+            status_txt = result.get("status", "ok") if isinstance(result, dict) else "ok"
+            await send_telegram(f"✅ CLOSED {coin} & cleared orders\nStatus: {status_txt}")
+            return
+
+        if BOT_PAUSED:
+            await send_telegram(f"⏸ Ignored {position.upper()} {coin} entry because bot is PAUSED.")
+            return
+
+        cancel_open_orders_for_coin(coin)
+        exchange.market_close(coin)
+
+        live_price = float(info.all_mids()[coin])
+        decimals = get_coin_decimals(coin)
+        size = round(usd_amount / live_price, decimals)
+        if size * live_price < 10.2:
+            size = round(10.5 / live_price, decimals)
+
+        is_buy = (position == "long")
+        result = exchange.market_open(coin, is_buy, size, None, 0.01)
+
+        entry_price = live_price
+        try:
+            statuses = result["response"]["data"]["statuses"]
+            if statuses and "filled" in statuses[0]:
+                entry_price = float(statuses[0]["filled"]["avgPx"])
+        except Exception:
+            pass
+
+        tp_text, sl_text = "None", "None"
+        if tp_percent > 0:
+            raw_tp = entry_price * (1 + tp_percent / 100) if is_buy else entry_price * (1 - tp_percent / 100)
+            tp_trig = round_hl_price(raw_tp, decimals)
+            tp_lim = round_hl_price(tp_trig * (0.95 if is_buy else 1.05), decimals)
+            tp_res = exchange.order(
+                coin,
+                not is_buy,
+                size,
+                tp_lim,
+                {"trigger": {"triggerPx": tp_trig, "isMarket": True, "tpsl": "tp"}},
+                reduce_only=True,
+            )
+            tp_stat = tp_res.get("response", {}).get("data", {}).get("statuses", [tp_res])[0]
+            tp_text = f"${tp_trig} (+{tp_percent}%) -> {tp_stat}"
+
+        if sl_percent > 0:
+            raw_sl = entry_price * (1 - sl_percent / 100) if is_buy else entry_price * (1 + sl_percent / 100)
+            sl_trig = round_hl_price(raw_sl, decimals)
+            sl_lim = round_hl_price(sl_trig * (0.95 if is_buy else 1.05), decimals)
+            sl_res = exchange.order(
+                coin,
+                not is_buy,
+                size,
+                sl_lim,
+                {"trigger": {"triggerPx": sl_trig, "isMarket": True, "tpsl": "sl"}},
+                reduce_only=True,
+            )
+            sl_stat = sl_res.get("response", {}).get("data", {}).get("statuses", [sl_res])[0]
+            sl_text = f"${sl_trig} (-{sl_percent}%) -> {sl_stat}"
+
+        await send_telegram(
+            f"🚀 OPENED {position.upper()} {coin}\n"
+            f"Size: {size} {coin} (~${usd_amount:.2f})\n"
+            f"Fill Price: ${entry_price}\n"
+            f"🎯 Native TP: {tp_text}\n"
+            f"🛑 Native SL: {sl_text}"
+        )
+    except Exception as e:
+        await send_telegram(f"❌ BOT ERROR on {data.get('coin', 'UNKNOWN')}: {str(e)}")
+
+
+@app.get("/")
+def health_check():
+    return {
+        "status": "Bot is awake and running with Native TP/SL & Telegram Command Centre",
+        "paused": BOT_PAUSED,
+        "override_usd_amount": OVERRIDE_USD_AMOUNT,
+        "api_days_remaining": get_days_until_expiry(),
+    }
+
+
+@app.post("/webhook")
+async def tradingview_webhook(request: Request, background_tasks: BackgroundTasks):
+    data = await request.json()
+    if data.get("secret") != SECRET_PASSPHRASE:
+        background_tasks.add_task(send_telegram, "⚠️ Blocked unauthorized webhook attempt.")
+        raise HTTPException(status_code=401, detail="Invalid secret")
+    background_tasks.add_task(execute_trade_task, data)
+    return {"status": "received"}
