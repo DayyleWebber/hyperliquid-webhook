@@ -1,6 +1,6 @@
 import os
 import httpx
-from fastapi import FastAPI, Request, HTTPException
+from fastapi import FastAPI, Request, HTTPException, BackgroundTasks
 from eth_account import Account
 from hyperliquid.exchange import Exchange
 from hyperliquid.info import Info
@@ -42,21 +42,8 @@ def get_coin_decimals(coin: str) -> int:
     return 1
 
 
-@app.get("/")
-def health_check():
-    return {"status": "Bot is awake and running with Telegram"}
-
-
-@app.post("/webhook")
-async def tradingview_webhook(request: Request):
-    data = {}
+async def execute_trade_task(data: dict):
     try:
-        data = await request.json()
-
-        if data.get("secret") != SECRET_PASSPHRASE:
-            await send_telegram("⚠️ Blocked unauthorized webhook attempt (invalid secret).")
-            raise HTTPException(status_code=401, detail="Invalid secret")
-
         coin = data["coin"].upper()
         position = data["position"].lower()
         usd_amount = float(data["usd_amount"])
@@ -66,7 +53,7 @@ async def tradingview_webhook(request: Request):
             result = exchange.market_close(coin)
             status_text = result.get("status", "ok") if isinstance(result, dict) else "ok"
             await send_telegram(f"✅ CLOSED {coin} position\nHyperliquid status: {status_text}")
-            return {"status": "closed", "result": result}
+            return
 
         # 2. Calculate $12 coin size and open Long or Short
         all_mids = info.all_mids()
@@ -88,12 +75,25 @@ async def tradingview_webhook(request: Request):
         )
         print(msg)
         await send_telegram(msg)
-        return {"status": "executed", "size": size, "result": result}
 
-    except HTTPException:
-        raise
     except Exception as e:
         err_msg = f"❌ BOT ERROR on {data.get('coin', 'UNKNOWN')}: {str(e)}"
         print(err_msg)
         await send_telegram(err_msg)
-        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/")
+def health_check():
+    return {"status": "Bot is awake and running with Telegram"}
+
+
+@app.post("/webhook")
+async def tradingview_webhook(request: Request, background_tasks: BackgroundTasks):
+    data = await request.json()
+
+    if data.get("secret") != SECRET_PASSPHRASE:
+        background_tasks.add_task(send_telegram, "⚠️ Blocked unauthorized webhook attempt (invalid secret).")
+        raise HTTPException(status_code=401, detail="Invalid secret")
+
+    background_tasks.add_task(execute_trade_task, data)
+    return {"status": "received"}
