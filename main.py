@@ -1,6 +1,6 @@
 import os
 import asyncio
-from datetime import datetime, timezone, date
+from datetime import datetime, date
 from zoneinfo import ZoneInfo
 import httpx
 from fastapi import FastAPI, Request, HTTPException, BackgroundTasks
@@ -26,7 +26,6 @@ api_wallet = Account.from_key(API_PRIVATE_KEY)
 info = Info(BASE_URL, skip_ws=True)
 exchange = Exchange(api_wallet, BASE_URL, account_address=MAIN_ADDRESS)
 
-# Runtime state (persists while server stays running)
 BOT_PAUSED = False
 OVERRIDE_USD_AMOUNT: float | None = None
 LAST_UPDATE_ID = 0
@@ -194,7 +193,6 @@ async def handle_telegram_command(text: str):
     parts = raw.split()
     cmd = parts[0].lower()
 
-    # Map button clicks to slash commands
     button_map = {
         "📊 status": "/status",
         "📈 history": "/history",
@@ -245,7 +243,8 @@ async def handle_telegram_command(text: str):
             try:
                 lev = int(parts[2])
                 res = exchange.update_leverage(lev, coin, is_cross=True)
-                await send_telegram(f"⚙️ Updated {coin} leverage to {lev}x (Cross)\nResponse: {res.get('status', 'ok')}")
+                status_str = res.get("status", "ok") if isinstance(res, dict) else "ok"
+                await send_telegram(f"⚙️ Updated {coin} leverage to {lev}x (Cross)\nResponse: {status_str}")
             except Exception as e:
                 await send_telegram(f"❌ Failed to update leverage for {coin}: {str(e)}")
     elif cmd in ("/start", "/help"):
@@ -273,3 +272,4 @@ async def telegram_polling_loop():
                     params={"offset": LAST_UPDATE_ID + 1, "timeout": 25},
                 )
                 data = resp.json()
+                for update in data.get("result", []):
