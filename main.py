@@ -26,7 +26,7 @@ exchange = Exchange(api_wallet, BASE_URL, account_address=MAIN_ADDRESS)
 async def send_telegram(message: str):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
-    url = f"https://telegram.org{TELEGRAM_BOT_TOKEN}/sendMessage"
+     url = "https://" + "api.telegram.org/bot" + f"{TELEGRAM_BOT_TOKEN}/sendMessage"
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             await client.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": message})
