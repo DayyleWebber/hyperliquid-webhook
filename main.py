@@ -28,6 +28,7 @@ RENDER_API_KEY = os.environ.get("RENDER_API_KEY", "")
 RENDER_SERVICE_ID = os.environ.get("RENDER_SERVICE_ID", "")
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "DayyleWebber/hyperliquid-webhook")
+FLEET_URLS = [u.strip() for u in os.environ.get("FLEET_URLS", "").split(",") if u.strip()]
 
 USE_TESTNET = os.environ.get("USE_TESTNET", "true").lower() == "true"
 BASE_URL = constants.TESTNET_API_URL if USE_TESTNET else constants.MAINNET_API_URL
@@ -38,6 +39,10 @@ exchange = Exchange(api_wallet, BASE_URL, account_address=MAIN_ADDRESS)
 
 BOT_PAUSED = False
 OVERRIDE_USD_AMOUNT: float | None = None
+BLOCKED_COINS: set[str] = set()
+GROK_CHAT_ACTIVE = False
+GROK_CHAT_HISTORY: list[dict] = []
+LAST_AUDIT_SUMMARY: str = ""
 LAST_UPDATE_ID = 0
 UK_TZ = ZoneInfo("Europe/London")
 
@@ -49,10 +54,53 @@ MAIN_MENU = {
         [{"text": "📊 Status"}, {"text": "📈 History"}],
         [{"text": "⏸ Pause"}, {"text": "▶️ Resume"}],
         [{"text": "📅 Report"}, {"text": "📰 News"}],
-        [{"text": "🧠 Grok Audit"}, {"text": "🚨 Close All"}],
+        [{"text": "🧠 Grok Audit"}, {"text": "🤖 Fleet Health Check"}],
+        [{"text": "💬 Ask Grok AI"}, {"text": "🚨 Close All"}],
     ],
     "resize_keyboard": True,
     "is_persistent": True,
+}
+
+AUDIT_INLINE_KB = {
+    "inline_keyboard": [
+        [{"text": "🛠️ Build GitHub PR From This Audit", "callback_data": "audit_build_pr"}],
+        [
+            {"text": "⏸ Pause Underperforming Coin", "callback_data": "audit_pause_worst"},
+            {"text": "📏 Optimise Trade Sizes", "callback_data": "audit_optimise_sizes"},
+        ],
+        [
+            {"text": "🔍 Deep-Dive Render Logs", "callback_data": "audit_render_logs"},
+            {"text": "💬 Ask Grok AI", "callback_data": "grok_chat_start"},
+        ],
+    ]
+}
+
+NEWS_INLINE_KB = {
+    "inline_keyboard": [
+        [
+            {"text": "🧠 Grok Market Risk Check", "callback_data": "news_risk_check"},
+            {"text": "💬 Ask Grok AI", "callback_data": "grok_chat_start"},
+        ]
+    ]
+}
+
+STATUS_INLINE_KB = {
+    "inline_keyboard": [
+        [
+            {"text": "🔄 Refresh Status", "callback_data": "status_refresh"},
+            {"text": "🚨 Close Worst Position", "callback_data": "status_close_worst"},
+        ],
+        [{"text": "💬 Ask Grok AI", "callback_data": "grok_chat_start"}],
+    ]
+}
+
+GROK_CHAT_INLINE_KB = {
+    "inline_keyboard": [
+        [
+            {"text": "🧹 Clear Memory", "callback_data": "grok_chat_clear"},
+            {"text": "❌ Exit Grok Chat", "callback_data": "grok_chat_exit"},
+        ]
+    ]
 }
 
 NEWS_FEEDS = [
@@ -69,7 +117,7 @@ WATCH_KEYWORDS = (
 def tg_url(method: str) -> str:
     return "https://" + "api.telegram.org/bot" + f"{TELEGRAM_BOT_TOKEN}/{method}"
 
-async def send_telegram(message: str):
+async def send_telegram(message: str, reply_markup: dict | None = None):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
     chunks = [message[i:i+3900] for i in range(0, len(message), 3900)] or [message]
@@ -78,10 +126,36 @@ async def send_telegram(message: str):
             for idx, chunk in enumerate(chunks):
                 payload = {"chat_id": TELEGRAM_CHAT_ID, "text": chunk}
                 if idx == len(chunks) - 1:
-                    payload["reply_markup"] = MAIN_MENU
+                    payload["reply_markup"] = reply_markup if reply_markup is not None else MAIN_MENU
                 await client.post(tg_url("sendMessage"), json=payload)
     except Exception as e:
         print("Telegram send error:", repr(e))
+
+async def edit_telegram_message(message_id: int, text: str, reply_markup: dict | None = None):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            payload = {
+                "chat_id": TELEGRAM_CHAT_ID,
+                "message_id": message_id,
+                "text": text[:4000],
+            }
+            if reply_markup:
+                payload["reply_markup"] = reply_markup
+            await client.post(tg_url("editMessageText"), json=payload)
+    except Exception as e:
+        print("Telegram edit error:", repr(e))
+
+async def answer_callback(callback_id: str, text: str = ""):
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            payload = {"callback_query_id": callback_id}
+            if text:
+                payload["text"] = text
+            await client.post(tg_url("answerCallbackQuery"), json=payload)
+    except Exception as e:
+        print("Callback answer error:", repr(e))
 
 def get_coin_decimals(coin: str) -> int:
     for asset in info.meta()["universe"]:
@@ -122,7 +196,8 @@ def build_status_report(title: str = "📊 BOT STATUS REPORT") -> str:
                 f"(uPnL: ${float(pos.get('unrealizedPnl', 0)):+.2f})"
             )
 
-    pos_text = "\n".join(pos_lines) if pos_lines else "• No open positions"
+    pos_text = "
+".join(pos_lines) if pos_lines else "• No open positions"
     days_left = get_days_until_expiry()
     expiry_line = f"{days_left} days left ({API_EXPIRY_STR})" if days_left >= 0 else "Unknown"
     if 0 <= days_left <= 7:
@@ -131,17 +206,30 @@ def build_status_report(title: str = "📊 BOT STATUS REPORT") -> str:
     mode = "⏸ PAUSED" if BOT_PAUSED else "🟢 ACTIVE"
     net = "Testnet" if USE_TESTNET else "Mainnet"
     size_txt = f"${OVERRIDE_USD_AMOUNT:.2f} (Telegram override)" if OVERRIDE_USD_AMOUNT else "TradingView JSON default"
+    blocked_txt = ", ".join(sorted(BLOCKED_COINS)) if BLOCKED_COINS else "None"
 
     return (
-        f"{title}\nState: {mode} ({net})\nTrade Size: {size_txt}\n"
-        f"Account Equity: ${equity:.2f}\nAvailable Margin: ${withdrawable:.2f}\n\n"
-        f"Open Positions:\n{pos_text}\n\n🔑 API Key Expiry: {expiry_line}"
+        f"{title}
+State: {mode} ({net})
+Trade Size: {size_txt}
+"
+        f"Paused Coins: {blocked_txt}
+"
+        f"Account Equity: ${equity:.2f}
+Available Margin: ${withdrawable:.2f}
+
+"
+        f"Open Positions:
+{pos_text}
+
+🔑 API Key Expiry: {expiry_line}"
     )
 
 def build_history_report() -> str:
     fills = info.user_fills(MAIN_ADDRESS)
     if not fills:
-        return "📈 RECENT TRADE HISTORY\nNo completed fills found yet."
+        return "📈 RECENT TRADE HISTORY
+No completed fills found yet."
     recent = fills[:10]
     lines, total_pnl, wins, closed = [], 0.0, 0, 0
     for f in recent:
@@ -156,7 +244,11 @@ def build_history_report() -> str:
         else:
             lines.append(f"• {f.get('coin')} {side} {float(f.get('sz', 0))} @ ${float(f.get('px', 0))} (Entry, fee: -${fee:.2f})")
     win_rate = f"{(wins / closed * 100):.0f}%" if closed > 0 else "N/A"
-    return f"📈 LAST {len(recent)} FILLS\nRealised Net PnL: ${total_pnl:+.2f} | Win Rate: {win_rate}\n\n" + "\n".join(lines)
+    return f"📈 LAST {len(recent)} FILLS
+Realised Net PnL: ${total_pnl:+.2f} | Win Rate: {win_rate}
+
+" + "
+".join(lines)
 
 async def build_news_report() -> str:
     priority_items = []
@@ -190,15 +282,20 @@ async def build_news_report() -> str:
 
     selected = (priority_items + general_items)[:8]
     if not selected:
-        return "📰 CRYPTO NEWS DIGEST\nUnable to fetch headlines right now. Try again shortly."
+        return "📰 CRYPTO NEWS DIGEST
+Unable to fetch headlines right now. Try again shortly."
 
     return (
-        "📰 CRYPTO NEWS DIGEST\n"
-        "(Prioritising LINK, BNB, ZEC & Major Market Movers)\n\n"
-        + "\n".join(selected)
+        "📰 CRYPTO NEWS DIGEST
+"
+        "(Prioritising LINK, BNB, ZEC & Major Market Movers)
+
+"
+        + "
+".join(selected)
     )
 
-async def fetch_recent_render_logs() -> str:
+async def fetch_recent_render_logs(limit: int = 50) -> str:
     if not RENDER_API_KEY or not RENDER_SERVICE_ID:
         return "Render API credentials not configured."
     headers = {"Authorization": f"Bearer {RENDER_API_KEY}", "Accept": "application/json"}
@@ -208,27 +305,29 @@ async def fetch_recent_render_logs() -> str:
             if svc_resp.status_code != 200:
                 return f"Could not fetch Render service metadata (HTTP {svc_resp.status_code})."
             owner_id = svc_resp.json().get("ownerId", "")
-            params = {"ownerId": owner_id, "resource": RENDER_SERVICE_ID, "limit": 50, "direction": "backward"}
+            params = {"ownerId": owner_id, "resource": RENDER_SERVICE_ID, "limit": limit, "direction": "backward"}
             log_resp = await client.get("https://api.render.com/v1/logs", headers=headers, params=params)
             if log_resp.status_code != 200:
                 return f"Could not fetch Render logs (HTTP {log_resp.status_code})."
             logs_data = log_resp.json().get("logs", [])
             lines = [f"[{item.get('timestamp', '')}] {item.get('message', '')}" for item in logs_data]
-            return "\n".join(lines[:40]) if lines else "No recent log lines returned."
+            return "
+".join(lines) if lines else "No recent log lines returned."
     except Exception as e:
         return f"Render log fetch error: {repr(e)}"
 
-async def ask_grok(system_prompt: str, user_prompt: str) -> str:
+async def ask_grok(system_prompt: str, user_prompt: str, history: list[dict] | None = None) -> str:
     if not XAI_API_KEY:
         return "⚠️ XAI_API_KEY is not set in Render Environment Variables."
     headers = {"Authorization": f"Bearer {XAI_API_KEY}", "Content-Type": "application/json"}
+    messages = [{"role": "system", "content": system_prompt}]
+    if history:
+        messages.extend(history[-10:])
+    messages.append({"role": "user", "content": user_prompt})
     payload = {
         "model": XAI_MODEL,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "temperature": 0.2,
+        "messages": messages,
+        "temperature": 0.25,
     }
     async with httpx.AsyncClient(timeout=60.0) as client:
         resp = await client.post("https://api.x.ai/v1/chat/completions", headers=headers, json=payload)
@@ -237,6 +336,7 @@ async def ask_grok(system_prompt: str, user_prompt: str) -> str:
         return resp.json()["choices"][0]["message"]["content"]
 
 async def run_grok_audit() -> str:
+    global LAST_AUDIT_SUMMARY
     fills = info.user_fills(MAIN_ADDRESS)[:30]
     fills_summary = [
         {
@@ -249,17 +349,149 @@ async def run_grok_audit() -> str:
         }
         for f in fills
     ]
-    recent_logs = await fetch_recent_render_logs()
+    recent_logs = await fetch_recent_render_logs(50)
     status_snapshot = build_status_report("SNAPSHOT")
 
     sys_prompt = "You are an expert quantitative crypto systems engineer supervising a live Hyperliquid perpetuals bot trading LINK, BNB, and ZEC via TradingView webhooks on FastAPI and Render. Be concise, practical, and direct. Analyse: (1) Server log health and any hidden errors, (2) Per-coin PnL, fee drag, and win/loss ratios, (3) Concrete parameter or code improvements. Format cleanly for Telegram under 2500 characters."
     user_prompt = (
-        f"CURRENT ACCOUNT & BOT STATUS:\n{status_snapshot}\n\n"
-        f"LAST 30 HYPERLIQUID FILLS:\n{json.dumps(fills_summary)}\n\n"
-        f"RECENT RENDER SERVER LOGS:\n{recent_logs}"
+        f"CURRENT ACCOUNT & BOT STATUS:
+{status_snapshot}
+
+"
+        f"LAST 30 HYPERLIQUID FILLS:
+{json.dumps(fills_summary)}
+
+"
+        f"RECENT RENDER SERVER LOGS:
+{recent_logs[:3000]}"
     )
     analysis = await ask_grok(sys_prompt, user_prompt)
-    return f"🧠 GROK SUPERVISOR AUDIT\n\n{analysis}"
+    LAST_AUDIT_SUMMARY = analysis
+    return f"🧠 GROK SUPERVISOR AUDIT
+
+{analysis}"
+
+async def pause_underperforming_coin() -> str:
+    fills = info.user_fills(MAIN_ADDRESS)[:40]
+    coin_net: dict[str, float] = {}
+    for f in fills:
+        c = f.get("coin")
+        if not c or c in BLOCKED_COINS:
+            continue
+        net = float(f.get("closedPnl", 0)) - float(f.get("fee", 0))
+        coin_net[c] = coin_net.get(c, 0.0) + net
+
+    for item in info.user_state(MAIN_ADDRESS).get("assetPositions", []):
+        pos = item.get("position", {})
+        c = pos.get("coin")
+        if c and c not in BLOCKED_COINS and float(pos.get("szi", 0)) != 0:
+            coin_net[c] = coin_net.get(c, 0.0) + float(pos.get("unrealizedPnl", 0))
+
+    if not coin_net:
+        return "ℹ️ No active unblocked coins found to evaluate."
+
+    worst_coin = min(coin_net, key=coin_net.get)
+    worst_val = coin_net[worst_coin]
+    BLOCKED_COINS.add(worst_coin)
+    return (
+        f"⏸ PAUSED UNDERPERFORMING COIN: {worst_coin}
+"
+        f"Recent Net Performance (Realised + uPnL - Fees): ${worst_val:+.2f}
+"
+        f"Blocked Coins: {', '.join(sorted(BLOCKED_COINS))}
+"
+        f"Profitable coins will continue trading normally. Use /unblock {worst_coin} to re-enable."
+    )
+
+async def deep_dive_render_logs() -> str:
+    logs = await fetch_recent_render_logs(100)
+    sys_prompt = "You are a senior DevOps & FastAPI reliability engineer. Inspect these Render server logs for warnings, timeouts, HTTP errors, latency spikes, or duplicate webhook blocks. Give a clear, plain-English diagnosis under 2000 characters."
+    diagnosis = await ask_grok(sys_prompt, f"LAST 100 RENDER LOG LINES:
+{logs[:4000]}")
+    return f"🔍 DEEP-DIVE RENDER LOGS
+
+{diagnosis}"
+
+async def optimise_trade_sizes() -> str:
+    state = info.user_state(MAIN_ADDRESS)
+    equity = float(state.get("marginSummary", {}).get("accountValue", 0))
+    mids = info.all_mids()
+    coins = ["LINK", "BNB", "ZEC"]
+    coin_specs = []
+    for c in coins:
+        price = float(mids.get(c, 0))
+        dec = get_coin_decimals(c)
+        min_step = 10 ** (-dec)
+        min_step_usd = round(min_step * price, 4)
+        coin_specs.append({
+            "coin": c,
+            "live_price": price,
+            "szDecimals": dec,
+            "min_step_qty": min_step,
+            "min_step_usd": min_step_usd,
+        })
+    sys_prompt = "You are a quantitative Hyperliquid execution specialist. Calculate each coin's minimum step value (szDecimals * price) vs current account equity, explain any step-rounding distortion (e.g. minimum order increments forcing oversized positions on small accounts), and recommend exact USD order sizes per coin to minimise fee drag. Keep under 2000 characters."
+    user_prompt = f"CURRENT EQUITY: ${equity:.2f}
+CURRENT OVERRIDE: {OVERRIDE_USD_AMOUNT}
+COIN SPECS:
+{json.dumps(coin_specs, indent=2)}"
+    advice = await ask_grok(sys_prompt, user_prompt)
+    return f"📏 OPTIMISED TRADE SIZES
+
+{advice}"
+
+async def grok_market_risk_check() -> str:
+    news_digest = await build_news_report()
+    status_snapshot = build_status_report("OPEN POSITIONS")
+    sys_prompt = "You are a crypto macro risk analyst. Review the live headlines and the user's open Hyperliquid positions (LINK, BNB, ZEC). Answer directly: Are any major macro events (CPI, Fed, SEC, hacks, exploits) happening or imminent today that warrant pausing new entries? Give a clear GO / CAUTION / PAUSE verdict under 1800 characters."
+    verdict = await ask_grok(sys_prompt, f"{status_snapshot}
+
+{news_digest}")
+    return f"🧠 GROK MARKET RISK CHECK
+
+{verdict}"
+
+async def close_worst_position() -> str:
+    try:
+        losers = []
+        for item in info.user_state(MAIN_ADDRESS).get("assetPositions", []):
+            pos = item.get("position", {})
+            szi = float(pos.get("szi", 0))
+            upnl = float(pos.get("unrealizedPnl", 0))
+            if szi != 0 and upnl < 0:
+                losers.append((upnl, pos["coin"]))
+        if not losers:
+            return "✅ No losing positions open right now. Winning positions left untouched."
+        losers.sort(key=lambda x: x[0])
+        worst_pnl, worst_coin = losers[0]
+        cancel_open_orders_for_coin(worst_coin)
+        exchange.market_close(worst_coin)
+        return f"🚨 Closed worst losing position: {worst_coin} (uPnL: ${worst_pnl:+.2f}).
+All other positions left open."
+    except Exception as e:
+        return f"❌ Error closing worst position: {str(e)}"
+
+async def run_fleet_health_check() -> str:
+    urls = FLEET_URLS if FLEET_URLS else ["http://127.0.0.1:8000/"]
+    fleet_data = {}
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        for url in urls:
+            try:
+                r = await client.get(url)
+                fleet_data[url] = r.json()
+            except Exception as e:
+                fleet_data[url] = {"error": str(e)}
+
+    local_status = build_status_report("PRIMARY NODE")
+    sys_prompt = "You are a multi-bot crypto fleet supervisor. Summarise total equity, paused states, API key expiry countdowns, and combined PnL across all reported Render bot endpoints into a single clean Telegram summary card under 2000 characters."
+    summary = await ask_grok(sys_prompt, f"FLEET ENDPOINT RESPONSES:
+{json.dumps(fleet_data, indent=2)}
+
+PRIMARY NODE DETAILS:
+{local_status}")
+    return f"🤖 FLEET HEALTH CHECK
+
+{summary}"
 
 async def create_grok_pull_request(goal: str = "Optimise execution safety, logging, and risk controls") -> str:
     if not XAI_API_KEY:
@@ -289,16 +521,25 @@ async def create_grok_pull_request(goal: str = "Optimise execution safety, loggi
             current_code = base64.b64decode(file_json["content"]).decode("utf-8")
 
             fills = info.user_fills(MAIN_ADDRESS)[:20]
-            logs = await fetch_recent_render_logs()
+            logs = await fetch_recent_render_logs(50)
             sys_prompt = "You are a senior Python FastAPI and Hyperliquid SDK developer. Review main.py, recent fills, and logs. Apply safe, clean improvements matching the user goal without breaking any existing environment variables, Telegram commands, or webhook endpoints. Return ONLY valid JSON with two keys: summary (short bullet list of changes for the PR description) and code (the complete updated main.py)."
             user_prompt = (
-                f"GOAL: {goal}\n\nRECENT FILLS: {json.dumps(fills[:15])}\n\n"
-                f"RECENT LOGS:\n{logs[:2500]}\n\nCURRENT main.py:\n{current_code}"
+                f"GOAL: {goal}
+
+RECENT FILLS: {json.dumps(fills[:15])}
+
+"
+                f"RECENT LOGS:
+{logs[:2500]}
+
+CURRENT main.py:
+{current_code}"
             )
             raw_reply = await ask_grok(sys_prompt, user_prompt)
             cleaned = raw_reply.strip()
             if cleaned.startswith("```"):
-                cleaned = cleaned.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+                cleaned = cleaned.split("
+", 1)[1].rsplit("```", 1)[0].strip()
             parsed = json.loads(cleaned)
             new_code = parsed["code"]
             pr_summary = parsed.get("summary", "Automated code improvement proposed by Grok Supervisor.")
@@ -333,7 +574,11 @@ async def create_grok_pull_request(goal: str = "Optimise execution safety, loggi
                     "title": f"🧠 Grok Improvement: {goal[:55]}",
                     "head": branch_name,
                     "base": "main",
-                    "body": f"### Proposed by Grok Background Supervisor\n\n{pr_summary}\n\n*Review the diff below and tap Merge pull request only if you approve.*",
+                    "body": f"### Proposed by Grok Background Supervisor
+
+{pr_summary}
+
+*Review the diff below and tap Merge pull request only if you approve.*",
                     "draft": True,
                 },
             )
@@ -342,9 +587,14 @@ async def create_grok_pull_request(goal: str = "Optimise execution safety, loggi
 
             pr_url = pr_resp.json().get("html_url", "")
             return (
-                f"✅ GROK DRAFT PULL REQUEST CREATED!\n\n"
-                f"{pr_summary}\n\n"
-                f"Review & Merge on GitHub:\n{pr_url}"
+                f"✅ GROK DRAFT PULL REQUEST CREATED!
+
+"
+                f"{pr_summary}
+
+"
+                f"Review & Merge on GitHub:
+{pr_url}"
             )
     except Exception as e:
         return f"❌ Error creating Grok Pull Request: {repr(e)}"
@@ -359,12 +609,63 @@ async def close_all_positions() -> str:
             if float(pos.get("szi", 0)) != 0:
                 exchange.market_close(pos["coin"])
                 closed.append(pos["coin"])
-        return f"🚨 Emergency Close-All executed!\nClosed: {', '.join(closed)}" if closed else "🚨 No open positions found (all open orders cleared)."
+        return f"🚨 Emergency Close-All executed!
+Closed: {', '.join(closed)}" if closed else "🚨 No open positions found (all open orders cleared)."
     except Exception as e:
         return f"❌ Error during Close-All: {str(e)}"
 
+async def handle_inline_callback(cb: dict):
+    global GROK_CHAT_ACTIVE, GROK_CHAT_HISTORY
+    cb_id = cb["id"]
+    data = cb.get("data", "")
+    msg = cb.get("message", {})
+    message_id = msg.get("message_id")
+
+    await answer_callback(cb_id)
+
+    if data == "grok_chat_start":
+        GROK_CHAT_ACTIVE = True
+        await send_telegram(
+            "💬 GROK AI CHAT ACTIVE
+"
+            "Send any message or question below. I have your live Hyperliquid equity, open positions, paused coins, and recent fills loaded as context.
+"
+            "Tap ❌ Exit Grok Chat or any menu button to return to normal mode.",
+            reply_markup=GROK_CHAT_INLINE_KB,
+        )
+    elif data == "grok_chat_clear":
+        GROK_CHAT_HISTORY = []
+        await send_telegram("🧹 Grok chat memory cleared. Ask your next question:", reply_markup=GROK_CHAT_INLINE_KB)
+    elif data == "grok_chat_exit":
+        GROK_CHAT_ACTIVE = False
+        await send_telegram("✅ Exited Grok AI Chat mode. Normal bot commands restored.")
+    elif data == "audit_build_pr":
+        goal = f"Implement recommendations from latest audit: {LAST_AUDIT_SUMMARY[:180]}" if LAST_AUDIT_SUMMARY else "Optimise execution safety, logging, and risk controls"
+        await send_telegram("🛠️ Grok is drafting a GitHub Pull Request from the audit... (~20s)")
+        await send_telegram(await create_grok_pull_request(goal), reply_markup=AUDIT_INLINE_KB)
+    elif data == "audit_pause_worst":
+        await send_telegram(await pause_underperforming_coin(), reply_markup=AUDIT_INLINE_KB)
+    elif data == "audit_render_logs":
+        await send_telegram("🔍 Pulling last 100 Render log lines for Grok diagnosis...")
+        await send_telegram(await deep_dive_render_logs(), reply_markup=AUDIT_INLINE_KB)
+    elif data == "audit_optimise_sizes":
+        await send_telegram("📏 Calculating minimum step values & optimal USD sizes...")
+        await send_telegram(await optimise_trade_sizes(), reply_markup=AUDIT_INLINE_KB)
+    elif data == "news_risk_check":
+        await send_telegram("🧠 Grok is checking today's macro & crypto event risks...")
+        await send_telegram(await grok_market_risk_check(), reply_markup=NEWS_INLINE_KB)
+    elif data == "status_refresh":
+        if message_id:
+            await edit_telegram_message(
+                message_id,
+                build_status_report(f"📊 LIVE BOT STATUS (Refreshed {datetime.now(UK_TZ).strftime('%H:%M:%S')})"),
+                reply_markup=STATUS_INLINE_KB,
+            )
+    elif data == "status_close_worst":
+        await send_telegram(await close_worst_position(), reply_markup=STATUS_INLINE_KB)
+
 async def handle_telegram_command(text: str):
-    global BOT_PAUSED, OVERRIDE_USD_AMOUNT
+    global BOT_PAUSED, OVERRIDE_USD_AMOUNT, GROK_CHAT_ACTIVE, GROK_CHAT_HISTORY
     raw = text.strip()
     parts = raw.split()
     bmap = {
@@ -375,31 +676,85 @@ async def handle_telegram_command(text: str):
         "📅 report": "/report",
         "📰 news": "/news",
         "🧠 grok audit": "/audit",
+        "🤖 fleet health check": "/fleet",
+        "💬 ask grok ai": "/grok",
         "🚨 close all": "/closeall",
     }
     cmd = bmap.get(raw.lower(), parts[0].lower())
 
-    if cmd == "/status":
-        await send_telegram(build_status_report("📊 LIVE BOT STATUS"))
+    is_command = (raw.lower() in bmap) or raw.startswith("/")
+    if GROK_CHAT_ACTIVE and not is_command:
+        live_status = build_status_report("LIVE BOT CONTEXT")
+        recent_fills = json.dumps(info.user_fills(MAIN_ADDRESS)[:10])
+        sys_prompt = (
+            "You are Grok AI embedded inside the user's Telegram trading command centre for their Hyperliquid bot (LINK, BNB, ZEC). "
+            "Answer any query—whether about their live account, trading strategy, market conditions, or general topics—clearly and concisely.
+
+"
+            f"{live_status}
+RECENT FILLS: {recent_fills}"
+        )
+        reply = await ask_grok(sys_prompt, raw, history=GROK_CHAT_HISTORY)
+        GROK_CHAT_HISTORY.append({"role": "user", "content": raw})
+        GROK_CHAT_HISTORY.append({"role": "assistant", "content": reply})
+        await send_telegram(reply, reply_markup=GROK_CHAT_INLINE_KB)
+        return
+
+    if cmd != "/grok":
+        GROK_CHAT_ACTIVE = False
+
+    if cmd == "/grok":
+        if len(parts) > 1:
+            query = " ".join(parts[1:])
+            live_status = build_status_report("LIVE BOT CONTEXT")
+            reply = await ask_grok(f"You are Grok AI inside the user's Hyperliquid Telegram bot.
+{live_status}", query)
+            await send_telegram(reply, reply_markup=GROK_CHAT_INLINE_KB)
+        else:
+            GROK_CHAT_ACTIVE = True
+            await send_telegram(
+                "💬 GROK AI CHAT ACTIVE
+"
+                "Ask me anything about your bot, positions, strategies, or general topics.
+"
+                "Tap ❌ Exit Grok Chat or any menu button when you're done.",
+                reply_markup=GROK_CHAT_INLINE_KB,
+            )
+    elif cmd == "/status":
+        await send_telegram(build_status_report("📊 LIVE BOT STATUS"), reply_markup=STATUS_INLINE_KB)
     elif cmd == "/history":
         await send_telegram(build_history_report())
     elif cmd == "/report":
-        await send_telegram(build_status_report("📅 08:00 UK ACCOUNT SUMMARY"))
+        await send_telegram(build_status_report("📅 08:00 UK ACCOUNT SUMMARY"), reply_markup=STATUS_INLINE_KB)
     elif cmd == "/news":
-        await send_telegram(await build_news_report())
+        await send_telegram(await build_news_report(), reply_markup=NEWS_INLINE_KB)
     elif cmd == "/audit":
         await send_telegram("🧠 Grok is auditing your Hyperliquid fills & Render logs... (~10s)")
-        await send_telegram(await run_grok_audit())
+        await send_telegram(await run_grok_audit(), reply_markup=AUDIT_INLINE_KB)
+    elif cmd == "/fleet":
+        await send_telegram("🤖 Checking fleet health across configured Render bots...")
+        await send_telegram(await run_fleet_health_check())
     elif cmd == "/propose_pr":
         goal = " ".join(parts[1:]) if len(parts) > 1 else "Optimise execution safety, logging, and risk controls"
         await send_telegram(f"🛠️ Grok is drafting a GitHub Pull Request for: '{goal}'... (~20s)")
-        await send_telegram(await create_grok_pull_request(goal))
+        await send_telegram(await create_grok_pull_request(goal), reply_markup=AUDIT_INLINE_KB)
     elif cmd == "/pause":
         BOT_PAUSED = True
         await send_telegram("⏸ Bot PAUSED. New entries blocked; exits & native TP/SL remain active.")
     elif cmd == "/resume":
         BOT_PAUSED = False
         await send_telegram("🟢 Bot RESUMED. Ready for new TradingView signals.")
+    elif cmd == "/unblock":
+        if len(parts) < 2:
+            await send_telegram(f"Blocked coins: {', '.join(sorted(BLOCKED_COINS)) or 'None'}
+Usage: /unblock ZEC or /unblock all")
+        elif parts[1].lower() == "all":
+            BLOCKED_COINS.clear()
+            await send_telegram("✅ Cleared all blocked coins.")
+        else:
+            c = parts[1].upper()
+            BLOCKED_COINS.discard(c)
+            await send_telegram(f"✅ Unblocked {c}. Active blocked list: {', '.join(sorted(BLOCKED_COINS)) or 'None'}")
     elif cmd == "/closeall":
         await send_telegram(await close_all_positions())
     elif cmd == "/size":
@@ -426,18 +781,28 @@ async def handle_telegram_command(text: str):
             try:
                 lev = int(parts[2])
                 res = exchange.update_leverage(lev, coin, is_cross=True)
-                await send_telegram(f"⚙️ Updated {coin} leverage to {lev}x (Cross)\nStatus: {res.get('status', 'ok') if isinstance(res, dict) else 'ok'}")
+                await send_telegram(f"⚙️ Updated {coin} leverage to {lev}x (Cross)
+Status: {res.get('status', 'ok') if isinstance(res, dict) else 'ok'}")
             except Exception as e:
                 await send_telegram(f"❌ Failed to update leverage: {str(e)}")
     elif cmd in ("/start", "/help"):
         await send_telegram(
-            "🤖 Webberiski Command Centre + Grok Supervisor Ready!\n\n"
-            "Buttons & Commands:\n"
-            "• 🧠 Grok Audit (/audit) — AI log & PnL review\n"
-            "• /propose_pr <goal> — Draft a GitHub PR for your review\n"
-            "• /size 20 | /size default\n"
-            "• /leverage LINK 3\n"
-            "• /history | /news | /status"
+            "🤖 Webberiski Command Centre + Grok Supervisor Ready!
+
+"
+            "Buttons & Commands:
+"
+            "• 💬 Ask Grok AI (/grok) — Chat live with Grok in Telegram
+"
+            "• 🧠 Grok Audit (/audit) — AI log & PnL review + action buttons
+"
+            "• 🤖 Fleet Health Check (/fleet) — Multi-bot Render summary
+"
+            "• /unblock <COIN|all> — Re-enable a paused coin
+"
+            "• /propose_pr <goal> — Draft a GitHub PR for your review
+"
+            "• /size 20 | /size default | /leverage LINK 3"
         )
 
 async def telegram_polling_loop():
@@ -447,12 +812,24 @@ async def telegram_polling_loop():
     while True:
         try:
             async with httpx.AsyncClient(timeout=35.0) as client:
-                resp = await client.get(tg_url("getUpdates"), params={"offset": LAST_UPDATE_ID + 1, "timeout": 25})
+                resp = await client.get(
+                    tg_url("getUpdates"),
+                    params={
+                        "offset": LAST_UPDATE_ID + 1,
+                        "timeout": 25,
+                        "allowed_updates": json.dumps(["message", "callback_query"]),
+                    },
+                )
                 for upd in resp.json().get("result", []):
                     LAST_UPDATE_ID = upd["update_id"]
-                    msg = upd.get("message", {})
-                    if str(msg.get("chat", {}).get("id", "")) == str(TELEGRAM_CHAT_ID) and msg.get("text"):
-                        await handle_telegram_command(msg["text"])
+                    if "callback_query" in upd:
+                        cb = upd["callback_query"]
+                        if str(cb.get("message", {}).get("chat", {}).get("id", "")) == str(TELEGRAM_CHAT_ID):
+                            await handle_inline_callback(cb)
+                    elif "message" in upd:
+                        msg = upd["message"]
+                        if str(msg.get("chat", {}).get("id", "")) == str(TELEGRAM_CHAT_ID) and msg.get("text"):
+                            await handle_telegram_command(msg["text"])
         except (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.RemoteProtocolError):
             await asyncio.sleep(1)
         except Exception as e:
@@ -467,11 +844,11 @@ async def daily_watchdog_loop():
             now_uk = datetime.now(UK_TZ)
             if now_uk.hour == 8 and last_sent_day != now_uk.date():
                 last_sent_day = now_uk.date()
-                await send_telegram(build_status_report("☀️ 08:00 UK DAILY BOT & PNL WATCHDOG"))
+                await send_telegram(build_status_report("☀️ 08:00 UK DAILY BOT & PNL WATCHDOG"), reply_markup=STATUS_INLINE_KB)
 
             if now_uk.weekday() == 6 and now_uk.hour == 19 and last_weekly_audit_day != now_uk.date() and XAI_API_KEY:
                 last_weekly_audit_day = now_uk.date()
-                await send_telegram(await run_grok_audit())
+                await send_telegram(await run_grok_audit(), reply_markup=AUDIT_INLINE_KB)
         except Exception as e:
             print("Watchdog error:", repr(e))
         await asyncio.sleep(60)
@@ -492,11 +869,16 @@ async def execute_trade_task(data: dict):
         if position == "flat":
             cancel_open_orders_for_coin(coin)
             result = exchange.market_close(coin)
-            await send_telegram(f"✅ CLOSED {coin} & cleared orders\nStatus: {result.get('status', 'ok') if isinstance(result, dict) else 'ok'}")
+            await send_telegram(f"✅ CLOSED {coin} & cleared orders
+Status: {result.get('status', 'ok') if isinstance(result, dict) else 'ok'}")
             return
 
         if BOT_PAUSED:
             await send_telegram(f"⏸ Ignored {position.upper()} {coin} entry because bot is PAUSED.")
+            return
+
+        if coin in BLOCKED_COINS:
+            await send_telegram(f"⏸ Ignored {position.upper()} {coin} entry because {coin} is in BLOCKED_COINS. Send /unblock {coin} to re-enable.")
             return
 
         cancel_open_orders_for_coin(coin)
@@ -535,10 +917,14 @@ async def execute_trade_task(data: dict):
             sl_text = f"${sl_trig} (-{sl_percent}%) -> {sl_res.get('response', {}).get('data', {}).get('statuses', [sl_res])[0]}"
 
         await send_telegram(
-            f"🚀 OPENED {position.upper()} {coin}\n"
-            f"Size: {size} {coin} (~${usd_amount:.2f})\n"
-            f"Fill Price: ${entry_price}\n"
-            f"🎯 Native TP: {tp_text}\n"
+            f"🚀 OPENED {position.upper()} {coin}
+"
+            f"Size: {size} {coin} (~${usd_amount:.2f})
+"
+            f"Fill Price: ${entry_price}
+"
+            f"🎯 Native TP: {tp_text}
+"
             f"🛑 Native SL: {sl_text}"
         )
     except Exception as e:
@@ -546,9 +932,13 @@ async def execute_trade_task(data: dict):
 
 @app.get("/")
 def health_check():
+    state = info.user_state(MAIN_ADDRESS)
+    equity = float(state.get("marginSummary", {}).get("accountValue", 0))
     return {
         "status": "Bot is awake and running with Grok Supervisor, Native TP/SL & Telegram Command Centre",
         "paused": BOT_PAUSED,
+        "blocked_coins": sorted(BLOCKED_COINS),
+        "equity_usd": equity,
         "override_usd_amount": OVERRIDE_USD_AMOUNT,
         "api_days_remaining": get_days_until_expiry(),
         "grok_supervisor_enabled": bool(XAI_API_KEY),
