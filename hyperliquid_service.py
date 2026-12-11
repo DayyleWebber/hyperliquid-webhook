@@ -1,0 +1,255 @@
+import time
+import xml.etree.ElementTree as ET
+from datetime import datetime, date
+import httpx
+import config
+
+NEWS_FEEDS = [
+    ("CoinDesk", "https://coindesk.com"),
+    ("Cointelegraph", "https://cointelegraph.com"),
+    ("Decrypt", "https://decrypt.co"),
+]
+
+WATCH_KEYWORDS = (
+    "link", "chainlink", "bnb", "binance", "zec", "zcash",
+    "bitcoin", "btc", "eth", "ethereum", "solana", "sol",
+    "fed", "sec", "etf", "cpi", "hack", "exploit"
+)
+
+
+def get_live_alert_coins() -> list[str]:
+    """Discovers active tickers dynamically from live webhooks, open positions, recent fills, overrides, and optional ALERT_COINS."""
+    discovered: list[str] = []
+
+    def add_coin(c: str | None):
+        if not c:
+            return
+        sym = str(c).strip().upper()
+        if sym and sym not in discovered:
+            discovered.append(sym)
+
+    for coin, _ts in sorted(config.ACTIVE_ALERT_COINS.items(), key=lambda x: x[1], reverse=True):
+        add_coin(coin)
+
+    for coin in sorted(config.LEVERAGE_SETTINGS.keys()):
+        add_coin(coin)
+    for coin in sorted(config.BLOCKED_COINS):
+        add_coin(coin)
+
+    try:
+        state = config.info.user_state(config.MAIN_ADDRESS)
+        for item in state.get("assetPositions", []):
+            pos = item.get("position", {})
+            if float(pos.get("szi", 0)) != 0:
+                add_coin(pos.get("coin"))
+    except Exception as e:
+        print("Live position coin discovery error:", repr(e))
+
+    try:
+        for f in config.info.user_fills(config.MAIN_ADDRESS)[:40]:
+            add_coin(f.get("coin"))
+    except Exception as e:
+        print("Recent fills coin discovery error:", repr(e))
+
+    for coin in config.INITIAL_COINS:
+        add_coin(coin)
+
+    return discovered
+
+
+def get_coin_decimals(coin: str) -> int:
+    for asset in config.info.meta()["universe"]:
+        if asset["name"] == coin:
+            return asset["szDecimals"]
+    return 1
+
+
+def round_hl_price(price: float, sz_decimals: int) -> float:
+    return round(float(f"{price:.5g}"), max(0, 6 - sz_decimals))
+
+
+def cancel_open_orders_for_coin(coin: str):
+    try:
+        for order in config.info.open_orders(config.MAIN_ADDRESS):
+            if order.get("coin") == coin:
+                config.exchange.cancel(coin, order["oid"])
+    except Exception as e:
+        print(f"Cancel error {coin}:", repr(e))
+
+
+def get_days_until_expiry() -> int:
+    try:
+        return (date.fromisoformat(config.API_EXPIRY_STR) - datetime.now(config.UK_TZ).date()).days
+    except Exception:
+        return -1
+
+
+def format_leverage_summary() -> str:
+    if not config.LEVERAGE_SETTINGS:
+        return "Exchange Default (No overrides)"
+    return ", ".join(f"{c}: {lev}x" for c, lev in sorted(config.LEVERAGE_SETTINGS.items()))
+
+
+def build_status_report(title: str = "📊 BOT STATUS REPORT") -> str:
+    state = config.info.user_state(config.MAIN_ADDRESS)
+    equity = float(state.get("marginSummary", {}).get("accountValue", 0))
+    withdrawable = float(state.get("withdrawable", 0))
+
+    pos_lines = []
+    for item in state.get("assetPositions", []):
+        pos = item.get("position", {})
+        szi = float(pos.get("szi", 0))
+        if szi != 0:
+            side = "LONG" if szi > 0 else "SHORT"
+            pos_lines.append(
+                f"• {pos.get('coin')} {side}: {abs(szi)} @ ${float(pos.get('entryPx', 0))} "
+                f"(uPnL: ${float(pos.get('unrealizedPnl', 0)):+.2f})"
+            )
+
+    pos_text = "\n".join(pos_lines) if pos_lines else "• No open positions"
+    days_left = get_days_until_expiry()
+    expiry_line = f"{days_left} days left ({config.API_EXPIRY_STR})" if days_left >= 0 else "Unknown"
+    if 0 <= days_left <= 7:
+        expiry_line += " ⚠️ RENEW SOON!"
+
+    mode = "⏸ PAUSED" if config.BOT_PAUSED else "🟢 ACTIVE"
+    net = "Testnet" if config.USE_TESTNET else "Mainnet"
+    size_txt = f"${config.OVERRIDE_USD_AMOUNT:.2f} (Telegram override)" if config.OVERRIDE_USD_AMOUNT else "TradingView JSON default"
+    blocked_txt = ", ".join(sorted(config.BLOCKED_COINS)) if config.BLOCKED_COINS else "None"
+    lev_txt = format_leverage_summary()
+    detected_txt = ", ".join(get_live_alert_coins()) or "None detected yet"
+
+    return (
+        f"{title}\nState: {mode} ({net})\nTrade Size: {size_txt}\n"
+        f"Live Alert Tickers: {detected_txt}\n"
+        f"Leverage Overrides: {lev_txt}\n"
+        f"Paused Coins: {blocked_txt}\n"
+        f"Account Equity: ${equity:.2f}\nAvailable Margin: ${withdrawable:.2f}\n\n"
+        f"Open Positions:\n{pos_text}\n\n🔑 API Key Expiry: {expiry_line}"
+    )
+
+
+def build_history_report() -> str:
+    fills = config.info.user_fills(config.MAIN_ADDRESS)
+    if not fills:
+        return "📈 RECENT TRADE HISTORY\nNo completed fills found yet."
+    recent = fills[:10]
+    lines, total_pnl, wins, closed = [], 0.0, 0, 0
+    for f in recent:
+        side = "BUY" if f.get("side") == "B" else "SELL"
+        pnl, fee = float(f.get("closedPnl", 0)), float(f.get("fee", 0))
+        net = pnl - fee
+        if pnl != 0:
+            closed += 1
+            total_pnl += net
+            wins += 1 if net > 0 else 0
+            lines.append(f"• {f.get('coin')} {side} {float(f.get('sz', 0))} @ ${float(f.get('px', 0))} | Net PnL: ${net:+.2f}")
+        else:
+            lines.append(f"• {f.get('coin')} {side} {float(f.get('sz', 0))} @ ${float(f.get('px', 0))} (Entry, fee: -${fee:.2f})")
+    win_rate = f"{(wins / closed * 100):.0f}%" if closed > 0 else "N/A"
+    return f"📈 LAST {len(recent)} FILLS\nRealised Net PnL: ${total_pnl:+.2f} | Win Rate: {win_rate}\n\n" + "\n".join(lines)
+
+
+async def build_news_report() -> str:
+    priority_items = []
+    general_items = []
+    seen_titles = set()
+    dynamic_kw = tuple(c.lower() for c in get_live_alert_coins()) + WATCH_KEYWORDS
+
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+        for source_name, feed_url in NEWS_FEEDS:
+            try:
+                resp = await client.get(feed_url, headers={"User-Agent": "Mozilla/5.0"})
+                if resp.status_code != 200:
+                    continue
+                root = ET.fromstring(resp.text)
+                for item in root.findall(".//item")[:6]:
+                    title_el = item.find("title")
+                    if title_el is None or not title_el.text:
+                        continue
+                    title = " ".join(title_el.text.strip().split())
+                    key = title.lower()
+                    if key in seen_titles:
+                        continue
+                    seen_titles.add(key)
+
+                    entry = f"• [{source_name}] {title}"
+                    if any(kw in key for kw in dynamic_kw):
+                        priority_items.append(entry)
+                    else:
+                        general_items.append(entry)
+            except Exception as e:
+                print(f"News feed error ({source_name}):", repr(e))
+
+    selected = (priority_items + general_items)[:8]
+    if not selected:
+        return "📰 CRYPTO NEWS DIGEST\nUnable to fetch headlines right now. Try again shortly."
+
+    coins_label = ", ".join(get_live_alert_coins()) or "LINK, BNB, ZEC"
+    return (
+        "📰 CRYPTO NEWS DIGEST\n"
+        f"(Prioritising {coins_label} & Major Market Movers)\n\n"
+        + "\n".join(selected)
+    )
+
+
+async def pause_underperforming_coin() -> str:
+    fills = config.info.user_fills(config.MAIN_ADDRESS)[:40]
+    coin_net: dict[str, float] = {}
+    for f in fills:
+        c = f.get("coin")
+        if not c or c in config.BLOCKED_COINS:
+            continue
+        net = float(f.get("closedPnl", 0)) - float(f.get("fee", 0))
+        coin_net[c] = coin_net.get(c, 0.0) + net
+
+    for item in config.info.user_state(config.MAIN_ADDRESS).get("assetPositions", []):
+        pos = item.get("position", {})
+        c = pos.get("coin")
+        if c and c not in config.BLOCKED_COINS and float(pos.get("szi", 0)) != 0:
+            coin_net[c] = coin_net.get(c, 0.0) + float(pos.get("unrealizedPnl", 0))
+
+    if not coin_net:
+        return "ℹ️ No active unblocked coins found to evaluate."
+
+    worst_coin = min(coin_net, key=coin_net.get)
+    worst_val = coin_net[worst_coin]
+    config.BLOCKED_COINS.add(worst_coin)
+    return (
+        f"⏸ PAUSED UNDERPERFORMING COIN: {worst_coin}\n"
+        f"Recent Net Performance (Realised + uPnL - Fees): ${worst_val:+.2f}\n"
+        f"Blocked Coins: {', '.join(sorted(config.BLOCKED_COINS))}\n"
+        f"Profitable coins will continue trading normally. Use /unblock {worst_coin} to re-enable."
+    )
+
+
+async def close_worst_position() -> str:
+    try:
+        losers = []
+        for item in config.info.user_state(config.MAIN_ADDRESS).get("assetPositions", []):
+            pos = item.get("position", {})
+            szi = float(pos.get("szi", 0))
+            upnl = float(pos.get("unrealizedPnl", 0))
+            if szi != 0 and upnl < 0:
+                losers.append((upnl, pos["coin"]))
+        if not losers:
+            return "✅ No losing positions open right now. Winning positions left untouched."
+        losers.sort(key=lambda x: x[0])
+        worst_pnl, worst_coin = losers[0]
+        cancel_open_orders_for_coin(worst_coin)
+        config.exchange.market_close(worst_coin)
+        return f"🚨 Closed worst losing position: {worst_coin} (uPnL: ${worst_pnl:+.2f}).\nAll other positions left open."
+    except Exception as e:
+        return f"❌ Error closing worst position: {str(e)}"
+
+
+async def close_all_positions() -> str:
+    try:
+        for order in config.info.open_orders(config.MAIN_ADDRESS):
+            config.exchange.cancel(order["coin"], order["oid"])
+        closed = []
+        for item in config.info.user_state(config.MAIN_ADDRESS).get("assetPositions", []):
+            pos = item.get("position", {})
+            if float(pos.get("szi", 0)) != 0:
+                config.exchange.market_close(pos["coin"])
+                closed.append(pos["coin"])
