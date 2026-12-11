@@ -138,21 +138,27 @@ def build_history_report() -> str:
     fills = config.info.user_fills(config.MAIN_ADDRESS)
     if not fills:
         return "📈 RECENT TRADE HISTORY\nNo completed fills found yet."
-    recent = fills[:10]
-    lines, total_pnl, wins, closed = [], 0.0, 0, 0
-    for f in recent:
+
+    # Only include realized closes (ignore pure entry fills)
+    closed_fills = [f for f in fills if float(f.get("closedPnl", 0)) != 0][:20]
+    if not closed_fills:
+        return "📈 RECENT TRADE HISTORY\nNo closed trades found yet (only entries)."
+
+    lines, total_pnl, wins = [], 0.0, 0
+    for f in closed_fills:
         side = "BUY" if f.get("side") == "B" else "SELL"
         pnl, fee = float(f.get("closedPnl", 0)), float(f.get("fee", 0))
         net = pnl - fee
-        if pnl != 0:
-            closed += 1
-            total_pnl += net
-            wins += 1 if net > 0 else 0
-            lines.append(f"• {f.get('coin')} {side} {float(f.get('sz', 0))} @ ${float(f.get('px', 0))} | Net PnL: ${net:+.2f}")
-        else:
-            lines.append(f"• {f.get('coin')} {side} {float(f.get('sz', 0))} @ ${float(f.get('px', 0))} (Entry, fee: -${fee:.2f})")
-    win_rate = f"{(wins / closed * 100):.0f}%" if closed > 0 else "N/A"
-    return f"📈 LAST {len(recent)} FILLS\nRealised Net PnL: ${total_pnl:+.2f} | Win Rate: {win_rate}\n\n" + "\n".join(lines)
+        total_pnl += net
+        wins += 1 if net > 0 else 0
+        lines.append(f"• {f.get('coin')} {side} {float(f.get('sz', 0))} @ ${float(f.get('px', 0))} | Net PnL: ${net:+.2f}")
+
+    win_rate = f"{(wins / len(closed_fills) * 100):.0f}%"
+    return (
+        f"📈 LAST {len(closed_fills)} CLOSED TRADES\n"
+        f"Realised Net PnL: ${total_pnl:+.2f} | Win Rate: {win_rate}\n\n"
+        + "\n".join(lines)
+    )
 
 
 async def build_news_report() -> str:
