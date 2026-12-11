@@ -18,7 +18,6 @@ WATCH_KEYWORDS = (
 
 
 def get_live_alert_coins() -> list[str]:
-    """Discovers active tickers dynamically from live webhooks, open positions, recent fills, overrides, and optional ALERT_COINS."""
     discovered: list[str] = []
 
     def add_coin(c: str | None):
@@ -28,17 +27,14 @@ def get_live_alert_coins() -> list[str]:
         if sym and sym not in discovered:
             discovered.append(sym)
 
-    # 1. Tickers that have fired live webhooks during this runtime (most recent first)
     for coin, _ts in sorted(config.ACTIVE_ALERT_COINS.items(), key=lambda x: x[1], reverse=True):
         add_coin(coin)
 
-    # 2. Tickers with active leverage overrides or paused states
     for coin in sorted(config.LEVERAGE_SETTINGS.keys()):
         add_coin(coin)
     for coin in sorted(config.BLOCKED_COINS):
         add_coin(coin)
 
-    # 3. Tickers with currently open Hyperliquid positions
     try:
         state = config.info.user_state(config.MAIN_ADDRESS)
         for item in state.get("assetPositions", []):
@@ -48,14 +44,12 @@ def get_live_alert_coins() -> list[str]:
     except Exception as e:
         print("Live position coin discovery error:", repr(e))
 
-    # 4. Tickers seen in recent Hyperliquid fills (survives server restarts automatically)
     try:
         for f in config.info.user_fills(config.MAIN_ADDRESS)[:40]:
             add_coin(f.get("coin"))
     except Exception as e:
         print("Recent fills coin discovery error:", repr(e))
 
-    # 5. Optional seed list via ALERT_COINS env var if set
     for coin in config.INITIAL_COINS:
         add_coin(coin)
 
@@ -96,13 +90,8 @@ def format_leverage_summary() -> str:
 
 
 def get_account_balances(state: dict) -> tuple[float, float]:
-    """
-    Returns (account_equity, available_margin) across both standard Perps Clearinghouse
-    and Unified Account / Spot USDC collateral.
-    """
     margin_summary = state.get("marginSummary", {})
     perps_equity = float(margin_summary.get("accountValue", 0))
-    # Note: 'withdrawable' is a top-level field on user_state, not inside marginSummary
     perps_withdrawable = float(state.get("withdrawable", margin_summary.get("withdrawable", 0)))
     total_margin_used = float(margin_summary.get("totalMarginUsed", 0))
 
@@ -120,7 +109,6 @@ def get_account_balances(state: dict) -> tuple[float, float]:
     except Exception as e:
         print("Spot user state check error:", repr(e))
 
-    # In Unified Account mode, USDC lives in Spot Clearinghouse and collateralises perps
     if perps_equity == 0 and spot_usdc_total > 0:
         unrealized_pnl = sum(
             float(item.get("position", {}).get("unrealizedPnl", 0))
@@ -135,157 +123,109 @@ def get_account_balances(state: dict) -> tuple[float, float]:
     return equity, available
 
 
-def build_scaling_projection(current_equity: float = 0.0, target_bankroll: float = 1000.0) -> str:
-    """
-    Simulates a $1,000 bankroll split evenly across all active alerts/coins (e.g., $333.33 across 3 alerts,
-    $200.00 across 5 alerts) using full past closed trade history, then computes performance-weighted
-    equity allocations per coin.
-    """
+def build_actual_pnl_report() -> str:
+    """Section 1: Real P&L from actual trades taken"""
     try:
         fills = config.info.user_fills(config.MAIN_ADDRESS)
     except Exception as e:
-        return f"📈 $1,000 SCALING SIMULATION\nUnable to fetch trade history: {e}"
+        return f"📈 ACTUAL P&L (Real Trades)\nError fetching fills: {e}"
 
-    closed_fills = [f for f in fills if float(f.get("closedPnl", 0)) != 0]
+    closed = [f for f in fills if float(f.get("closedPnl", 0)) != 0]
+    if not closed:
+        return "📈 ACTUAL P&L (Real Trades)\nNo closed trades yet."
 
-    # Active unblocked coins (fallback to discovered coins or 3 default slots)
-    all_coins = get_live_alert_coins()
-    active_coins = [c for c in all_coins if c not in config.BLOCKED_COINS]
-    if not active_coins:
-        active_coins = all_coins if all_coins else ["LINK", "BNB", "ZEC"]
-
-    num_alerts = len(active_coins)
-    even_alloc = target_bankroll / num_alerts
-
-    if not closed_fills:
-        alloc_lines = [
-            f"• {c}: {100.0 / num_alerts:.1f}% (${even_alloc:.2f}/trade) — awaiting closed trade data"
-            for c in active_coins
-        ]
-        return (
-            f"📈 $1,000 SCALING SIMULATION ({num_alerts} Active Alerts @ ${even_alloc:.2f} each)\n"
-            f"No closed trades recorded yet to project scaled PnL.\n\n"
-            f"💡 ADVISED EQUITY SPLIT ($1,000 Bankroll):\n" + "\n".join(alloc_lines)
-        )
-
-    # Aggregate complete historical stats across all closed fills
-    coin_stats: dict[str, dict] = {
-        c: {"net": 0.0, "gross_win": 0.0, "gross_loss": 0.0, "trades": 0, "wins": 0, "scaled_net": 0.0}
-        for c in active_coins
-    }
-
-    total_actual_net = 0.0
-    total_scaled_net = 0.0
-    total_wins = 0
-    total_gross_win = 0.0
-    total_gross_loss = 0.0
-
-    for f in closed_fills:
-        c = str(f.get("coin", "")).upper()
-        pnl = float(f.get("closedPnl", 0))
-        fee = float(f.get("fee", 0))
-        net = pnl - fee
-
-        sz = float(f.get("sz", 0))
-        px = float(f.get("px", 0))
-        notional = sz * px
-
-        # Scale each trade's return % onto the even-split $1,000 allocation ($333.33 for 3 alerts, $200 for 5, etc.)
-        if notional > 0:
-            trade_return_pct = net / notional
-            scaled_trade_net = trade_return_pct * even_alloc
-        elif current_equity > 0:
-            scaled_trade_net = net * (target_bankroll / current_equity)
-        else:
-            scaled_trade_net = net * (even_alloc / 50.0)
-
-        total_actual_net += net
-        total_scaled_net += scaled_trade_net
+    total_net = 0.0
+    wins = 0
+    lines = []
+    for f in closed[:15]:
+        net = float(f.get("closedPnl", 0)) - float(f.get("fee", 0))
+        total_net += net
         if net > 0:
-            total_wins += 1
-            total_gross_win += net
-        else:
-            total_gross_loss += abs(net)
+            wins += 1
+        lines.append(f"• {f['coin']} {f['side']} | Net: ${net:+.2f}")
 
+    win_rate = (wins / len(closed) * 100) if closed else 0
+    return (
+        f"📈 ACTUAL P&L (Real Trades - Current Wallet)\n"
+        f"Total Net PnL: ${total_net:+.2f} | Win Rate: {win_rate:.0f}%\n\n" +
+        "\n".join(lines)
+    )
+
+
+def build_333_projection() -> str:
+    """Section 2: Projected P&L if every trade was taken at exactly $333"""
+    try:
+        fills = config.info.user_fills(config.MAIN_ADDRESS)
+    except Exception as e:
+        return f"📊 $333 PER TRADE PROJECTION\nError: {e}"
+
+    closed = [f for f in fills if float(f.get("closedPnl", 0)) != 0]
+    if not closed:
+        return "📊 $333 PER TRADE PROJECTION\nNo closed trades to project."
+
+    total_scaled = 0.0
+    for f in closed:
+        net = float(f.get("closedPnl", 0)) - float(f.get("fee", 0))
+        notional = float(f.get("sz", 0)) * float(f.get("px", 0))
+        if notional > 0:
+            pct = net / notional
+            total_scaled += pct * 333
+
+    return (
+        f"📊 $333 PER TRADE PROJECTION\n"
+        f"If every historical trade was taken at $333:\n"
+        f"Projected Net PnL: ${total_scaled:+.2f}"
+    )
+
+
+def build_1000_weighting() -> str:
+    """Section 3: Recommended allocation weights for $1000 per trade"""
+    try:
+        fills = config.info.user_fills(config.MAIN_ADDRESS)
+    except Exception:
+        return "💡 $1000 ALLOCATION RECOMMENDATION\nUnable to fetch history."
+
+    closed = [f for f in fills if float(f.get("closedPnl", 0)) != 0]
+    if not closed:
+        return "💡 $1000 ALLOCATION RECOMMENDATION\nNot enough trade history yet."
+
+    coin_stats = {}
+    for f in closed:
+        c = f.get("coin", "").upper()
+        net = float(f.get("closedPnl", 0)) - float(f.get("fee", 0))
         if c not in coin_stats:
-            coin_stats[c] = {"net": 0.0, "gross_win": 0.0, "gross_loss": 0.0, "trades": 0, "wins": 0, "scaled_net": 0.0}
-
+            coin_stats[c] = {"net": 0.0, "trades": 0, "wins": 0}
         coin_stats[c]["net"] += net
-        coin_stats[c]["scaled_net"] += scaled_trade_net
         coin_stats[c]["trades"] += 1
         if net > 0:
             coin_stats[c]["wins"] += 1
-            coin_stats[c]["gross_win"] += net
-        else:
-            coin_stats[c]["gross_loss"] += abs(net)
 
-    n_trades = len(closed_fills)
-    win_rate = (total_wins / n_trades) * 100.0
-    profit_factor = (total_gross_win / total_gross_loss) if total_gross_loss > 0 else float("inf")
-    pf_str = f"{profit_factor:.2f}" if profit_factor != float("inf") else "∞"
-    avg_scaled_trade = total_scaled_net / n_trades
-    projected_ending_equity = target_bankroll + total_scaled_net
-    roi_pct = (total_scaled_net / target_bankroll) * 100.0
+    # Simple performance score
+    scores = {}
+    for c, s in coin_stats.items():
+        if s["trades"] == 0:
+            continue
+        wr = s["wins"] / s["trades"]
+        scores[c] = max(0.1, s["net"] * wr)
 
-    # Performance-weighted allocation scoring across active coins
-    # Score blends scaled net PnL, win rate, and profit factor with a 5% defensive floor for active coins
-    raw_scores: dict[str, float] = {}
-    for c in active_coins:
-        st = coin_stats.get(c, {"net": 0.0, "gross_win": 0.0, "gross_loss": 0.0, "trades": 0, "wins": 0, "scaled_net": 0.0})
-        if st["trades"] == 0:
-            raw_scores[c] = 1.0  # Neutral baseline weight for brand-new alerts
-        else:
-            c_wr = st["wins"] / st["trades"]
-            c_pf = (st["gross_win"] / st["gross_loss"]) if st["gross_loss"] > 0 else (2.5 if st["gross_win"] > 0 else 0.2)
-            c_pf = min(c_pf, 4.0)
-            pnl_factor = max(0.15, 1.0 + (st["scaled_net"] / even_alloc))
-            raw_scores[c] = max(0.05, pnl_factor * (0.5 + c_wr) * (0.5 + 0.5 * c_pf))
+    if not scores:
+        return "💡 $1000 ALLOCATION RECOMMENDATION\nNo usable performance data."
 
-    score_sum = sum(raw_scores.values()) or 1.0
-    min_floor_pct = 5.0 if num_alerts <= 10 else (50.0 / num_alerts)
-    remaining_pct = max(0.0, 100.0 - (min_floor_pct * num_alerts))
+    total_score = sum(scores.values())
+    lines = []
+    for c, score in sorted(scores.items(), key=lambda x: x[1], reverse=True):
+        weight = (score / total_score) * 1000
+        lines.append(f"• {c}: ${weight:.0f} per trade")
 
-    allocations: dict[str, float] = {}
-    for c in active_coins:
-        allocations[c] = min_floor_pct + (raw_scores[c] / score_sum) * remaining_pct
+    return "💡 $1000 ALLOCATION RECOMMENDATION\n" + "\n".join(lines)
 
-    # Sort advised coins highest allocation first
-    sorted_active = sorted(active_coins, key=lambda x: allocations[x], reverse=True)
-    alloc_lines = []
-    for c in sorted_active:
-        pct = allocations[c]
-        usd_alloc = (pct / 100.0) * target_bankroll
-        st = coin_stats[c]
-        if st["trades"] > 0:
-            c_wr = (st["wins"] / st["trades"]) * 100.0
-            tag = "⬆️ Overweight" if usd_alloc > even_alloc * 1.05 else ("⬇️ Underweight" if usd_alloc < even_alloc * 0.95 else "➡️ Even")
-            alloc_lines.append(
-                f"• {c}: {pct:.1f}% (${usd_alloc:.2f}/trade) {tag} | "
-                f"{st['trades']} trades, {c_wr:.0f}% WR, Scaled PnL: ${st['scaled_net']:+.2f}"
-            )
-        else:
-            alloc_lines.append(
-                f"• {c}: {pct:.1f}% (${usd_alloc:.2f}/trade) 🆕 No closed trades yet"
-            )
 
-    best_coin = sorted_active[0]
-    worst_coin = sorted_active[-1]
-    advice_note = (
-        f"Shift capital toward {best_coin} (${(allocations[best_coin]/100)*target_bankroll:.2f}) "
-        f"and keep {worst_coin} (${(allocations[worst_coin]/100)*target_bankroll:.2f}) capped until its win rate/PnL improves."
-        if num_alerts > 1 else
-        f"Allocate ${target_bankroll:.2f} to {best_coin} or add more alert tickers to diversify."
-    )
-
-    return (
-        f"📈 $1,000 SCALING SIMULATION ({n_trades} All-Time Closed Trades)\n"
-        f"Even Split Baseline: {num_alerts} alerts × ${even_alloc:.2f}/trade\n"
-        f"Simulated Net PnL: ${total_scaled_net:+.2f} ({roi_pct:+.1f}%) → Est. Equity: ${projected_ending_equity:.2f}\n"
-        f"Win Rate: {win_rate:.1f}% | Profit Factor: {pf_str} | Avg/Trade: ${avg_scaled_trade:+.2f}\n\n"
-        f"💡 ADVISED PERFORMANCE WEIGHTAGE ($1,000 Bankroll):\n"
-        + "\n".join(alloc_lines)
-        + f"\n🧭 Strategy Advice: {advice_note}"
-    )
+def build_scaling_projection(current_equity: float = 0.0, target_bankroll: float = 1000.0) -> str:
+    """Returns all three sections cleanly"""
+    actual = build_actual_pnl_report()
+    proj333 = build_333_projection()
+    weight = build_1000_weighting()
+    return f"{actual}\n\n{proj333}\n\n{weight}"
 
 
 def build_status_report(title: str = "📊 BOT STATUS REPORT") -> str:
@@ -335,7 +275,6 @@ def build_history_report() -> str:
     if not fills:
         return "📈 RECENT TRADE HISTORY\nNo completed fills found yet."
 
-    # Only include realized closes (ignore pure entry fills)
     closed_fills = [f for f in fills if float(f.get("closedPnl", 0)) != 0][:20]
     if not closed_fills:
         return "📈 RECENT TRADE HISTORY\nNo closed trades found yet (only entries)."
@@ -533,16 +472,14 @@ async def execute_trade_task(data: dict, notify_fn):
         if sl_percent > 0:
             raw_sl = entry_price * (1 - sl_percent / 100) if is_buy else entry_price * (1 + sl_percent / 100)
             sl_trig = round_hl_price(raw_sl, decimals)
-            sl_lim = round_hl_price(sl_trig * (0.95 if is_buy else 1.05), decimals)
+            sl_lim = round_hl_price(sl_trig * (1.05 if is_buy else 0.95), decimals)
             sl_res = config.exchange.order(coin, not is_buy, size, sl_lim, {"trigger": {"triggerPx": sl_trig, "isMarket": True, "tpsl": "sl"}}, reduce_only=True)
             sl_text = f"${sl_trig} (-{sl_percent}%) -> {sl_res.get('response', {}).get('data', {}).get('statuses', [sl_res])[0]}"
 
         await notify_fn(
-            f"🚀 OPENED {position.upper()} {coin}\n"
-            f"Size: {size} {coin} (~${usd_amount:.2f}) | Leverage: {lev_note}\n"
-            f"Fill Price: ${entry_price}\n"
-            f"🎯 Native TP: {tp_text}\n"
-            f"🛑 Native SL: {sl_text}"
+            f"✅ {position.upper()} {coin} @ ~${entry_price}\n"
+            f"Size: {size} | Leverage: {lev_note}\n"
+            f"TP: {tp_text} | SL: {sl_text}"
         )
     except Exception as e:
-        await notify_fn(f"❌ BOT ERROR on {data.get('coin', 'UNKNOWN')}: {str(e)}")
+        await notify_fn(f"❌ Trade error for {data.get('coin')}: {str(e)}")
