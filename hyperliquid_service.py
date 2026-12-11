@@ -98,7 +98,7 @@ def format_leverage_summary() -> str:
 def build_status_report(title: str = "📊 BOT STATUS REPORT") -> str:
     state = config.info.user_state(config.MAIN_ADDRESS)
     equity = float(state.get("marginSummary", {}).get("accountValue", 0))
-    withdrawable = float(state.get("withdrawable", 0))
+    withdrawable = float(state.get("marginSummary", {}).get("withdrawable", 0))
 
     pos_lines = []
     for item in state.get("assetPositions", []):
