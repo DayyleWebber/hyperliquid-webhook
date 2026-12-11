@@ -1,6 +1,6 @@
 import time
 import xml.etree.ElementTree as ET
-from datetime import datetime, date, timedelta
+from datetime import datetime, date
 import httpx
 import config
 
@@ -102,6 +102,7 @@ def get_account_balances(state: dict) -> tuple[float, float]:
     """
     margin_summary = state.get("marginSummary", {})
     perps_equity = float(margin_summary.get("accountValue", 0))
+    # Note: 'withdrawable' is a top-level field on user_state, not inside marginSummary
     perps_withdrawable = float(state.get("withdrawable", margin_summary.get("withdrawable", 0)))
     total_margin_used = float(margin_summary.get("totalMarginUsed", 0))
 
@@ -119,6 +120,7 @@ def get_account_balances(state: dict) -> tuple[float, float]:
     except Exception as e:
         print("Spot user state check error:", repr(e))
 
+    # In Unified Account mode, USDC lives in Spot Clearinghouse and collateralises perps
     if perps_equity == 0 and spot_usdc_total > 0:
         unrealized_pnl = sum(
             float(item.get("position", {}).get("unrealizedPnl", 0))
@@ -131,64 +133,6 @@ def get_account_balances(state: dict) -> tuple[float, float]:
         available = perps_withdrawable + spot_usdc_available
 
     return equity, available
-
-
-def build_scaling_projection() -> str:
-    """Projects performance using $333.33 per signal on a $1000 account (3 signals)."""
-    fills = config.info.user_fills(config.MAIN_ADDRESS)
-    if not fills:
-        return "📈 SCALING PROJECTIONS\nInsufficient history for projections."
-
-    recent = [f for f in fills if float(f.get("closedPnl", 0)) != 0]
-    if len(recent) < 5:
-        recent = [f for f in fills if float(f.get("closedPnl", 0)) != 0][:30]
-
-    if not recent:
-        return "📈 SCALING PROJECTIONS\nNo closed trades found."
-
-    coin_pnl = {}
-    total_net = 0.0
-    wins = 0
-
-    for f in recent:
-        c = f.get("coin")
-        net = float(f.get("closedPnl", 0)) - float(f.get("fee", 0))
-        total_net += net
-        wins += 1 if net > 0 else 0
-        coin_pnl[c] = coin_pnl.get(c, 0.0) + net
-
-    n = len(recent)
-    win_rate = wins / n
-    avg_net = total_net / n
-
-    scale_factor = 333.33 / 50.0
-    scaled_avg_net = avg_net * scale_factor
-
-    monthly_trades = 30
-    avg_pct = (scaled_avg_net / 333.33) * 100 if scaled_avg_net else 0
-
-    proj_30d = 1000 * ((1 + avg_pct / 100) ** monthly_trades) if avg_pct > 0 else 1000
-    proj_90d = 1000 * ((1 + avg_pct / 100) ** (monthly_trades * 3)) if avg_pct > 0 else 1000
-
-    positive_coins = [c for c in coin_pnl if coin_pnl[c] > 0] or list(coin_pnl.keys())
-    total_pos = sum(abs(coin_pnl.get(c, 0)) for c in positive_coins) or 1
-
-    alloc_lines = []
-    for c in sorted(positive_coins):
-        perf = coin_pnl.get(c, 0.0)
-        weight = abs(perf) / total_pos
-        pct = max(5, round(weight * 100))
-        dollars = round(pct * 3.333)
-        scaled_net = perf * scale_factor
-        alloc_lines.append(f"• {c}: {pct}% (~${dollars} per signal)  [scaled hist net ${scaled_net:+.2f}]")
-
-    return (
-        f"📈 SCALING PROJECTIONS (last {n} trades)\n"
-        f"Win rate: {win_rate*100:.0f}% | Avg net/trade (scaled): ${scaled_avg_net:+.2f}\n"
-        f"$1000 account (3 signals) → 30d est: ${proj_30d:.0f} | 90d est: ${proj_90d:.0f}\n\n"
-        f"💰 RECOMMENDED SIGNAL ALLOCATIONS ($333.33 base):\n" + "\n".join(alloc_lines) +
-        "\n\n(Allocations adjust automatically as new tickers and performance data arrive.)"
-    )
 
 
 def build_status_report(title: str = "📊 BOT STATUS REPORT") -> str:
@@ -219,47 +163,229 @@ def build_status_report(title: str = "📊 BOT STATUS REPORT") -> str:
     lev_txt = format_leverage_summary()
     detected_txt = ", ".join(get_live_alert_coins()) or "None detected yet"
 
-    projection = build_scaling_projection()
-
     return (
         f"{title}\nState: {mode} ({net})\nTrade Size: {size_txt}\n"
         f"Live Alert Tickers: {detected_txt}\n"
         f"Leverage Overrides: {lev_txt}\n"
         f"Paused Coins: {blocked_txt}\n"
         f"Account Equity: ${equity:.2f}\nAvailable Margin: ${withdrawable:.2f}\n\n"
-        f"{projection}\n\n"
         f"Open Positions:\n{pos_text}\n\n🔑 API Key Expiry: {expiry_line}"
     )
 
 
-async def execute_trade_task(data: dict, send_telegram):
-    """Handles incoming TradingView webhook and executes the trade."""
-    try:
-        coin = str(data.get("coin", "")).upper().strip()
-        if not coin or coin in config.BLOCKED_COINS:
-            await send_telegram(f"⚠️ Trade ignored for {coin or 'unknown'} (blocked or invalid).")
-            return
+def build_history_report() -> str:
+    fills = config.info.user_fills(config.MAIN_ADDRESS)
+    if not fills:
+        return "📈 RECENT TRADE HISTORY\nNo completed fills found yet."
 
-        side = str(data.get("side", "")).lower()
-        if side not in ("buy", "sell"):
-            await send_telegram("⚠️ Invalid side in webhook payload.")
-            return
+    # Only include realized closes (ignore pure entry fills)
+    closed_fills = [f for f in fills if float(f.get("closedPnl", 0)) != 0][:20]
+    if not closed_fills:
+        return "📈 RECENT TRADE HISTORY\nNo closed trades found yet (only entries)."
 
-        if coin in config.LEVERAGE_SETTINGS:
+    lines, total_pnl, wins = [], 0.0, 0
+    for f in closed_fills:
+        side = "BUY" if f.get("side") == "B" else "SELL"
+        pnl, fee = float(f.get("closedPnl", 0)), float(f.get("fee", 0))
+        net = pnl - fee
+        total_pnl += net
+        wins += 1 if net > 0 else 0
+
+        sz = float(f.get("sz", 0))
+        px = float(f.get("px", 0))
+        entry_value = sz * px
+        pct = (net / entry_value * 100) if entry_value > 0 else 0.0
+
+        lines.append(
+            f"• {f.get('coin')} {side} {sz} @ ${px} | Net PnL: ${net:+.2f} ({pct:+.1f}%)"
+        )
+
+    win_rate = f"{(wins / len(closed_fills) * 100):.0f}%"
+    return (
+        f"📈 LAST {len(closed_fills)} CLOSED TRADES\n"
+        f"Realised Net PnL: ${total_pnl:+.2f} | Win Rate: {win_rate}\n\n"
+        + "\n".join(lines)
+    )
+
+
+async def build_news_report() -> str:
+    priority_items = []
+    general_items = []
+    seen_titles = set()
+    dynamic_kw = tuple(c.lower() for c in get_live_alert_coins()) + WATCH_KEYWORDS
+
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+        for source_name, feed_url in NEWS_FEEDS:
             try:
-                config.exchange.update_leverage(config.LEVERAGE_SETTINGS[coin], coin, is_cross=True)
+                resp = await client.get(feed_url, headers={"User-Agent": "Mozilla/5.0"})
+                if resp.status_code != 200:
+                    continue
+                root = ET.fromstring(resp.text)
+                for item in root.findall(".//item")[:6]:
+                    title_el = item.find("title")
+                    if title_el is None or not title_el.text:
+                        continue
+                    title = " ".join(title_el.text.strip().split())
+                    key = title.lower()
+                    if key in seen_titles:
+                        continue
+                    seen_titles.add(key)
+
+                    entry = f"• [{source_name}] {title}"
+                    if any(kw in key for kw in dynamic_kw):
+                        priority_items.append(entry)
+                    else:
+                        general_items.append(entry)
             except Exception as e:
-                print(f"Leverage sync warning for {coin}: {e}")
+                print(f"News feed error ({source_name}):", repr(e))
 
-        usd_size = config.OVERRIDE_USD_AMOUNT or float(data.get("usd_size", 50))
-        px = float(data.get("price", 0)) or None
+    selected = (priority_items + general_items)[:8]
+    if not selected:
+        return "📰 CRYPTO NEWS DIGEST\nUnable to fetch headlines right now. Try again shortly."
 
-        is_buy = side == "buy"
-        result = config.exchange.market_open(coin, is_buy, usd_size, px, reduce_only=False)
+    coins_label = ", ".join(get_live_alert_coins()) or "LINK, BNB, ZEC"
+    return (
+        "📰 CRYPTO NEWS DIGEST\n"
+        f"(Prioritising {coins_label} & Major Market Movers)\n\n"
+        + "\n".join(selected)
+    )
 
-        if result and "filled" in str(result).lower():
-            await send_telegram(f"✅ {side.upper()} {coin} executed (~${usd_size:.2f})")
-        else:
-            await send_telegram(f"⚠️ {side.upper()} {coin} order sent but no fill confirmation.")
+
+async def pause_underperforming_coin() -> str:
+    fills = config.info.user_fills(config.MAIN_ADDRESS)[:40]
+    coin_net: dict[str, float] = {}
+    for f in fills:
+        c = f.get("coin")
+        if not c or c in config.BLOCKED_COINS:
+            continue
+        net = float(f.get("closedPnl", 0)) - float(f.get("fee", 0))
+        coin_net[c] = coin_net.get(c, 0.0) + net
+
+    for item in config.info.user_state(config.MAIN_ADDRESS).get("assetPositions", []):
+        pos = item.get("position", {})
+        c = pos.get("coin")
+        if c and c not in config.BLOCKED_COINS and float(pos.get("szi", 0)) != 0:
+            coin_net[c] = coin_net.get(c, 0.0) + float(pos.get("unrealizedPnl", 0))
+
+    if not coin_net:
+        return "ℹ️ No active unblocked coins found to evaluate."
+
+    worst_coin = min(coin_net, key=coin_net.get)
+    worst_val = coin_net[worst_coin]
+    config.BLOCKED_COINS.add(worst_coin)
+    return (
+        f"⏸ PAUSED UNDERPERFORMING COIN: {worst_coin}\n"
+        f"Recent Net Performance (Realised + uPnL - Fees): ${worst_val:+.2f}\n"
+        f"Blocked Coins: {', '.join(sorted(config.BLOCKED_COINS))}\n"
+        f"Profitable coins will continue trading normally. Use /unblock {worst_coin} to re-enable."
+    )
+
+
+async def close_worst_position() -> str:
+    try:
+        losers = []
+        for item in config.info.user_state(config.MAIN_ADDRESS).get("assetPositions", []):
+            pos = item.get("position", {})
+            szi = float(pos.get("szi", 0))
+            upnl = float(pos.get("unrealizedPnl", 0))
+            if szi != 0 and upnl < 0:
+                losers.append((upnl, pos["coin"]))
+        if not losers:
+            return "✅ No losing positions open right now. Winning positions left untouched."
+        losers.sort(key=lambda x: x[0])
+        worst_pnl, worst_coin = losers[0]
+        cancel_open_orders_for_coin(worst_coin)
+        config.exchange.market_close(worst_coin)
+        return f"🚨 Closed worst losing position: {worst_coin} (uPnL: ${worst_pnl:+.2f}).\nAll other positions left open."
     except Exception as e:
-        await send_telegram(f"❌ Trade execution error for {coin}: {repr(e)}")
+        return f"❌ Error closing worst position: {str(e)}"
+
+
+async def close_all_positions() -> str:
+    try:
+        for order in config.info.open_orders(config.MAIN_ADDRESS):
+            config.exchange.cancel(order["coin"], order["oid"])
+        closed = []
+        for item in config.info.user_state(config.MAIN_ADDRESS).get("assetPositions", []):
+            pos = item.get("position", {})
+            if float(pos.get("szi", 0)) != 0:
+                config.exchange.market_close(pos["coin"])
+                closed.append(pos["coin"])
+        return f"🚨 Emergency Close-All executed!\nClosed: {', '.join(closed)}" if closed else "🚨 No open positions found (all open orders cleared)."
+    except Exception as e:
+        return f"❌ Error during Close-All: {str(e)}"
+
+
+async def execute_trade_task(data: dict, notify_fn):
+    try:
+        coin = data["coin"].upper()
+        config.ACTIVE_ALERT_COINS[coin] = time.time()
+        position = data["position"].lower()
+        usd_amount = config.OVERRIDE_USD_AMOUNT if config.OVERRIDE_USD_AMOUNT is not None else float(data["usd_amount"])
+        tp_percent = float(data.get("tp_percent", 0))
+        sl_percent = float(data.get("sl_percent", 0))
+
+        if position == "flat":
+            cancel_open_orders_for_coin(coin)
+            result = config.exchange.market_close(coin)
+            await notify_fn(f"✅ CLOSED {coin} & cleared orders\nStatus: {result.get('status', 'ok') if isinstance(result, dict) else 'ok'}")
+            return
+
+        if config.BOT_PAUSED:
+            await notify_fn(f"⏸ Ignored {position.upper()} {coin} entry because bot is PAUSED.")
+            return
+
+        if coin in config.BLOCKED_COINS:
+            await notify_fn(f"⏸ Ignored {position.upper()} {coin} entry because {coin} is in BLOCKED_COINS. Send /unblock {coin} to re-enable.")
+            return
+
+        cancel_open_orders_for_coin(coin)
+        config.exchange.market_close(coin)
+
+        lev_note = "Default"
+        if coin in config.LEVERAGE_SETTINGS:
+            target_lev = config.LEVERAGE_SETTINGS[coin]
+            config.exchange.update_leverage(target_lev, coin, is_cross=True)
+            lev_note = f"{target_lev}x (Cross)"
+
+        live_price = float(config.info.all_mids()[coin])
+        decimals = get_coin_decimals(coin)
+        size = round(usd_amount / live_price, decimals)
+        if size * live_price < 10.2:
+            size = round(10.5 / live_price, decimals)
+
+        is_buy = (position == "long")
+        result = config.exchange.market_open(coin, is_buy, size, None, 0.01)
+
+        entry_price = live_price
+        try:
+            statuses = result["response"]["data"]["statuses"]
+            if statuses and "filled" in statuses[0]:
+                entry_price = float(statuses[0]["filled"]["avgPx"])
+        except Exception:
+            pass
+
+        tp_text, sl_text = "None", "None"
+        if tp_percent > 0:
+            raw_tp = entry_price * (1 + tp_percent / 100) if is_buy else entry_price * (1 - tp_percent / 100)
+            tp_trig = round_hl_price(raw_tp, decimals)
+            tp_lim = round_hl_price(tp_trig * (0.95 if is_buy else 1.05), decimals)
+            tp_res = config.exchange.order(coin, not is_buy, size, tp_lim, {"trigger": {"triggerPx": tp_trig, "isMarket": True, "tpsl": "tp"}}, reduce_only=True)
+            tp_text = f"${tp_trig} (+{tp_percent}%) -> {tp_res.get('response', {}).get('data', {}).get('statuses', [tp_res])[0]}"
+
+        if sl_percent > 0:
+            raw_sl = entry_price * (1 - sl_percent / 100) if is_buy else entry_price * (1 + sl_percent / 100)
+            sl_trig = round_hl_price(raw_sl, decimals)
+            sl_lim = round_hl_price(sl_trig * (0.95 if is_buy else 1.05), decimals)
+            sl_res = config.exchange.order(coin, not is_buy, size, sl_lim, {"trigger": {"triggerPx": sl_trig, "isMarket": True, "tpsl": "sl"}}, reduce_only=True)
+            sl_text = f"${sl_trig} (-{sl_percent}%) -> {sl_res.get('response', {}).get('data', {}).get('statuses', [sl_res])[0]}"
+
+        await notify_fn(
+            f"🚀 OPENED {position.upper()} {coin}\n"
+            f"Size: {size} {coin} (~${usd_amount:.2f}) | Leverage: {lev_note}\n"
+            f"Fill Price: ${entry_price}\n"
+            f"🎯 Native TP: {tp_text}\n"
+            f"🛑 Native SL: {sl_text}"
+        )
+    except Exception as e:
+        await notify_fn(f"❌ BOT ERROR on {data.get('coin', 'UNKNOWN')}: {str(e)}")
