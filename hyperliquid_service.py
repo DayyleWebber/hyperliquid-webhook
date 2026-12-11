@@ -136,7 +136,7 @@ def get_account_balances(state: dict) -> tuple[float, float]:
 
 
 def build_scaling_projection() -> str:
-    """Projects $1000 account growth and suggests per-coin allocations using last 3 months (or all) of realized fills."""
+    """Projects $1000 account growth and recommends % allocations scaled to $333 per coin (3-bot model)."""
     fills = config.info.user_fills(config.MAIN_ADDRESS)
     if not fills:
         return "📈 SCALING PROJECTIONS\nInsufficient history for projections."
@@ -161,9 +161,8 @@ def build_scaling_projection() -> str:
     n = len(recent)
     win_rate = wins / n
     avg_net = total_net / n
-    avg_pct = (avg_net / 50) * 100 if avg_net else 0  # assume ~$50 avg entry for rough %
+    avg_pct = (avg_net / 333) * 100 if avg_net else 0   # scaled to $333 position size
 
-    # Simple compound projection (conservative daily trades = n / days_in_window)
     days = max(30, (datetime.now().timestamp() * 1000 - recent[-1]["time"]) / (86400 * 1000))
     daily_trades = n / days
     monthly_trades = daily_trades * 30
@@ -171,21 +170,23 @@ def build_scaling_projection() -> str:
     proj_30d = 1000 * ((1 + avg_pct / 100) ** monthly_trades) if avg_pct > 0 else 1000
     proj_90d = 1000 * ((1 + avg_pct / 100) ** (monthly_trades * 3)) if avg_pct > 0 else 1000
 
-    # Allocation advice: weight by historical coin performance
+    # Performance-weighted allocation % (sums to 100%)
     active = get_live_alert_coins()
     total_pos = sum(max(0, coin_pnl.get(c, 0)) for c in active) or 1
     alloc_lines = []
     for c in active:
         perf = max(0, coin_pnl.get(c, 0))
         weight = perf / total_pos
-        suggested_usd = round(50 + weight * 150, 0)  # base $50 + performance tilt
-        alloc_lines.append(f"• {c}: ${suggested_usd:.0f} (hist net ${perf:+.2f})")
+        pct = round(weight * 100)
+        scaled_net = perf * (333 / 50)   # rough scale from tiny actual size to $333
+        alloc_lines.append(f"• {c}: {pct}% (~${pct*3.33:.0f} on $1000)  [scaled hist net ${scaled_net:+.2f}]")
 
     return (
         f"📈 SCALING PROJECTIONS (last {len(recent)} trades / ~{int(days)} days)\n"
-        f"Win rate: {win_rate*100:.0f}% | Avg net/trade: ${avg_net:+.2f}\n"
+        f"Win rate: {win_rate*100:.0f}% | Avg net/trade (scaled): ${avg_net * (333/50):+.2f}\n"
         f"$1000 account → 30d est: ${proj_30d:.0f} | 90d est: ${proj_90d:.0f}\n\n"
-        f"💰 Suggested allocations (performance-weighted):\n" + "\n".join(alloc_lines)
+        f"💰 RECOMMENDED ALLOCATIONS (performance-weighted, $333 base):\n" + "\n".join(alloc_lines) +
+        "\n\n(These % allocations will be used for weekly Grok audit recommendations and can be adjusted as more data arrives.)"
     )
 
 
