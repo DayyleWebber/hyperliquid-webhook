@@ -53,7 +53,7 @@ ACTIVE_ALERT_COINS: dict[str, float] = {}
 GROK_CHAT_ACTIVE: bool = False
 GROK_CHAT_HISTORY: list[dict] = []
 LAST_AUDIT_SUMMARY: str = ""
-LAST_PROPOSED_FILE: dict[str, str] | None = None  # {"target_path": "main.py", "content": "...", "summary": "..."}
+LAST_PROPOSED_FILE: dict[str, str] | None = None
 LAST_UPDATE_ID: int = 0
 
 RECENT_WEBHOOKS: dict[tuple[str, str], float] = {}
@@ -61,3 +61,7 @@ DUPLICATE_COOLDOWN_SECONDS: float = 15.0
 
 # Optional secondary address for merging historical fills (old wallet)
 HISTORY_ADDRESS = os.environ.get("HISTORY_ADDRESS", "").strip()
+
+# --- Scaling Targets (12-month goal) ---
+TARGET_TOTAL_EXPOSURE_USD: float = 1000.0   # Total across all 3 bots
+TARGET_BOT_SHARE: float = 1 / 3             # This bot's portion (adjust as needed)
