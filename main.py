@@ -29,6 +29,7 @@ RENDER_SERVICE_ID = os.environ.get("RENDER_SERVICE_ID", "")
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
 GITHUB_REPO = os.environ.get("GITHUB_REPO", "DayyleWebber/hyperliquid-webhook")
 FLEET_URLS = [u.strip() for u in os.environ.get("FLEET_URLS", "").split(",") if u.strip()]
+INITIAL_COINS = [c.strip().upper() for c in os.environ.get("ALERT_COINS", "").split(",") if c.strip()]
 
 USE_TESTNET = os.environ.get("USE_TESTNET", "true").lower() == "true"
 BASE_URL = constants.TESTNET_API_URL if USE_TESTNET else constants.MAINNET_API_URL
@@ -41,7 +42,7 @@ BOT_PAUSED = False
 OVERRIDE_USD_AMOUNT: float | None = None
 BLOCKED_COINS: set[str] = set()
 LEVERAGE_SETTINGS: dict[str, int] = {}
-SUPPORTED_COINS = ("LINK", "BNB", "ZEC")
+ACTIVE_ALERT_COINS: dict[str, float] = {}
 GROK_CHAT_ACTIVE = False
 GROK_CHAT_HISTORY: list[dict] = []
 LAST_AUDIT_SUMMARY: str = ""
@@ -64,15 +65,66 @@ MAIN_MENU = {
     "is_persistent": True,
 }
 
-LEVERAGE_COIN_KB = {
-    "inline_keyboard": [
-        [
-            {"text": "LINK", "callback_data": "lev_coin_LINK"},
-            {"text": "BNB", "callback_data": "lev_coin_BNB"},
-            {"text": "ZEC", "callback_data": "lev_coin_ZEC"},
-        ],
-    ]
-}
+def get_live_alert_coins() -> list[str]:
+    """Discovers active tickers dynamically from live webhooks, open positions, recent fills, overrides, and optional ALERT_COINS."""
+    discovered: list[str] = []
+
+    def add_coin(c: str | None):
+        if not c:
+            return
+        sym = str(c).strip().upper()
+        if sym and sym not in discovered:
+            discovered.append(sym)
+
+    # 1. Tickers that have fired live webhooks during this runtime (most recent first)
+    for coin, _ts in sorted(ACTIVE_ALERT_COINS.items(), key=lambda x: x[1], reverse=True):
+        add_coin(coin)
+
+    # 2. Tickers with active leverage overrides or paused states
+    for coin in sorted(LEVERAGE_SETTINGS.keys()):
+        add_coin(coin)
+    for coin in sorted(BLOCKED_COINS):
+        add_coin(coin)
+
+    # 3. Tickers with currently open Hyperliquid positions
+    try:
+        state = info.user_state(MAIN_ADDRESS)
+        for item in state.get("assetPositions", []):
+            pos = item.get("position", {})
+            if float(pos.get("szi", 0)) != 0:
+                add_coin(pos.get("coin"))
+    except Exception as e:
+        print("Live position coin discovery error:", repr(e))
+
+    # 4. Tickers seen in recent Hyperliquid fills (survives server restarts automatically)
+    try:
+        for f in info.user_fills(MAIN_ADDRESS)[:40]:
+            add_coin(f.get("coin"))
+    except Exception as e:
+        print("Recent fills coin discovery error:", repr(e))
+
+    # 5. Optional seed list via ALERT_COINS env var if set
+    for coin in INITIAL_COINS:
+        add_coin(coin)
+
+    return discovered
+
+def build_leverage_coin_kb() -> dict:
+    """Dynamically builds inline coin buttons strictly from live alert tickers."""
+    coins = get_live_alert_coins()
+    rows = []
+    # Arrange up to 3 buttons per row so 1 to 10+ coins look clean on mobile
+    for i in range(0, len(coins), 3):
+        chunk = coins[i:i + 3]
+        rows.append([
+            {
+                "text": f"{c} ({LEVERAGE_SETTINGS[c]}x)" if c in LEVERAGE_SETTINGS else c,
+                "callback_data": f"lev_coin_{c}",
+            }
+            for c in chunk
+        ])
+    rows.append([{"text": "🔄 Refresh Coins", "callback_data": "lev_back"}])
+    return {"inline_keyboard": rows}
 
 def build_leverage_value_kb(coin: str) -> dict:
     return {
@@ -141,8 +193,14 @@ NEWS_FEEDS = [
 
 WATCH_KEYWORDS = (
     "link", "chainlink", "bnb", "binance", "zec", "zcash",
-    "bitcoin", "btc", "eth", "ethereum", "fed", "sec", "etf", "cpi", "hack", "exploit"
+    "bitcoin", "btc", "eth", "ethereum", "solana", "sol",
+    "fed", "sec", "etf", "cpi", "hack", "exploit"
 )
+
+def normalize_cmd_text(text: str) -> str:
+    """Strips invisible Unicode variation selectors (e.g. U+FE0F on ⚙️) and normalises whitespace."""
+    cleaned = text.replace("\ufe0f", "").replace("\ufe0e", "")
+    return " ".join(cleaned.strip().lower().split())
 
 def tg_url(method: str) -> str:
     return "https://" + "api.telegram.org/bot" + f"{TELEGRAM_BOT_TOKEN}/{method}"
@@ -251,9 +309,11 @@ def build_status_report(title: str = "📊 BOT STATUS REPORT") -> str:
     size_txt = f"${OVERRIDE_USD_AMOUNT:.2f} (Telegram override)" if OVERRIDE_USD_AMOUNT else "TradingView JSON default"
     blocked_txt = ", ".join(sorted(BLOCKED_COINS)) if BLOCKED_COINS else "None"
     lev_txt = format_leverage_summary()
+    detected_txt = ", ".join(get_live_alert_coins()) or "None detected yet"
 
     return (
         f"{title}\nState: {mode} ({net})\nTrade Size: {size_txt}\n"
+        f"Live Alert Tickers: {detected_txt}\n"
         f"Leverage Overrides: {lev_txt}\n"
         f"Paused Coins: {blocked_txt}\n"
         f"Account Equity: ${equity:.2f}\nAvailable Margin: ${withdrawable:.2f}\n\n"
@@ -284,6 +344,7 @@ async def build_news_report() -> str:
     priority_items = []
     general_items = []
     seen_titles = set()
+    dynamic_kw = tuple(c.lower() for c in get_live_alert_coins()) + WATCH_KEYWORDS
 
     async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
         for source_name, feed_url in NEWS_FEEDS:
@@ -303,7 +364,7 @@ async def build_news_report() -> str:
                     seen_titles.add(key)
 
                     entry = f"• [{source_name}] {title}"
-                    if any(kw in key for kw in WATCH_KEYWORDS):
+                    if any(kw in key for kw in dynamic_kw):
                         priority_items.append(entry)
                     else:
                         general_items.append(entry)
@@ -314,9 +375,10 @@ async def build_news_report() -> str:
     if not selected:
         return "📰 CRYPTO NEWS DIGEST\nUnable to fetch headlines right now. Try again shortly."
 
+    coins_label = ", ".join(get_live_alert_coins()) or "LINK, BNB, ZEC"
     return (
         "📰 CRYPTO NEWS DIGEST\n"
-        "(Prioritising LINK, BNB, ZEC & Major Market Movers)\n\n"
+        f"(Prioritising {coins_label} & Major Market Movers)\n\n"
         + "\n".join(selected)
     )
 
@@ -415,9 +477,10 @@ async def run_grok_chat_turn(user_text: str):
             recent_fills = "[]"
 
         repo_code = await fetch_github_repo_files()
+        active_coins_str = ", ".join(get_live_alert_coins()) or "none yet"
 
         sys_prompt = (
-            f"You are Grok AI embedded inside the user's Telegram trading command centre for their Hyperliquid bot ({GITHUB_REPO}, trading LINK, BNB, ZEC). "
+            f"You are Grok AI embedded inside the user's Telegram trading command centre for their Hyperliquid bot ({GITHUB_REPO}, live alert tickers: {active_coins_str}). "
             "You HAVE direct read access to their live running repository files (`main.py` and `requirements.txt`), live Hyperliquid account state, and recent fills below. "
             "Use this exact code and account context to answer any questions about how the bot works, bugs, improvements, trading strategy, or general topics clearly and concisely.\n\n"
             f"{live_status}\nRECENT FILLS: {recent_fills}\n\n"
@@ -448,7 +511,7 @@ async def run_grok_audit() -> str:
     status_snapshot = build_status_report("SNAPSHOT")
     repo_code = await fetch_github_repo_files()
 
-    sys_prompt = "You are an expert quantitative crypto systems engineer supervising a live Hyperliquid perpetuals bot trading LINK, BNB, and ZEC via TradingView webhooks on FastAPI and Render. You can see the live repo code, fills, and Render logs. Be concise, practical, and direct. Analyse: (1) Server log health and any hidden errors, (2) Per-coin PnL, fee drag, and win/loss ratios, (3) Concrete parameter or code improvements. Format cleanly for Telegram under 2500 characters."
+    sys_prompt = "You are an expert quantitative crypto systems engineer supervising a live Hyperliquid perpetuals bot receiving TradingView webhooks on FastAPI and Render. You can see the live repo code, fills, and Render logs. Be concise, practical, and direct. Analyse: (1) Server log health and any hidden errors, (2) Per-coin PnL, fee drag, and win/loss ratios, (3) Concrete parameter or code improvements. Format cleanly for Telegram under 2500 characters."
     user_prompt = (
         f"CURRENT ACCOUNT & BOT STATUS:\n{status_snapshot}\n\n"
         f"LAST 30 HYPERLIQUID FILLS:\n{json.dumps(fills_summary)}\n\n"
@@ -498,7 +561,7 @@ async def optimise_trade_sizes() -> str:
     state = info.user_state(MAIN_ADDRESS)
     equity = float(state.get("marginSummary", {}).get("accountValue", 0))
     mids = info.all_mids()
-    coins = ["LINK", "BNB", "ZEC"]
+    coins = get_live_alert_coins() or ["LINK", "BNB", "ZEC"]
     coin_specs = []
     for c in coins:
         price = float(mids.get(c, 0))
@@ -520,7 +583,7 @@ async def optimise_trade_sizes() -> str:
 async def grok_market_risk_check() -> str:
     news_digest = await build_news_report()
     status_snapshot = build_status_report("OPEN POSITIONS")
-    sys_prompt = "You are a crypto macro risk analyst. Review the live headlines and the user's open Hyperliquid positions (LINK, BNB, ZEC). Answer directly: Are any major macro events (CPI, Fed, SEC, hacks, exploits) happening or imminent today that warrant pausing new entries? Give a clear GO / CAUTION / PAUSE verdict under 1800 characters."
+    sys_prompt = "You are a crypto macro risk analyst. Review the live headlines and the user's open Hyperliquid positions. Answer directly: Are any major macro events (CPI, Fed, SEC, hacks, exploits) happening or imminent today that warrant pausing new entries? Give a clear GO / CAUTION / PAUSE verdict under 1800 characters."
     verdict = await ask_grok(sys_prompt, f"{status_snapshot}\n\n{news_digest}")
     return f"🧠 GROK MARKET RISK CHECK\n\n{verdict}"
 
@@ -692,7 +755,7 @@ async def handle_inline_callback(cb: dict):
             await edit_telegram_message(
                 message_id,
                 f"✅ {coin} Leverage set to {lev}x (Cross)\n{sync_note}\n\nActive Overrides: {format_leverage_summary()}",
-                reply_markup=LEVERAGE_COIN_KB,
+                reply_markup=build_leverage_coin_kb(),
             )
     elif data.startswith("lev_clear_"):
         coin = data.replace("lev_clear_", "")
@@ -701,14 +764,20 @@ async def handle_inline_callback(cb: dict):
             await edit_telegram_message(
                 message_id,
                 f"🧹 Cleared custom leverage override for {coin}.\n\nActive Overrides: {format_leverage_summary()}",
-                reply_markup=LEVERAGE_COIN_KB,
+                reply_markup=build_leverage_coin_kb(),
             )
     elif data == "lev_back":
+        coins = get_live_alert_coins()
+        prompt_txt = (
+            f"⚙️ SELECT COIN FOR LEVERAGE\nLive Alert Tickers ({len(coins)}): {', '.join(coins)}\nActive Overrides: {format_leverage_summary()}"
+            if coins else
+            "⚙️ SELECT COIN FOR LEVERAGE\nNo live alert tickers detected yet. Once a TradingView alert fires or a position is opened, its ticker button will appear here automatically."
+        )
         if message_id:
             await edit_telegram_message(
                 message_id,
-                f"⚙️ SELECT COIN FOR LEVERAGE\nActive Overrides: {format_leverage_summary()}",
-                reply_markup=LEVERAGE_COIN_KB,
+                prompt_txt,
+                reply_markup=build_leverage_coin_kb(),
             )
     elif data == "grok_chat_start":
         GROK_CHAT_ACTIVE = True
@@ -752,23 +821,27 @@ async def handle_inline_callback(cb: dict):
 async def handle_telegram_command(text: str):
     global BOT_PAUSED, OVERRIDE_USD_AMOUNT, GROK_CHAT_ACTIVE, GROK_CHAT_HISTORY
     raw = text.strip()
-    parts = raw.split()
+    norm = normalize_cmd_text(raw)
+    parts = norm.split()
     bmap = {
         "📊 status": "/status",
         "📈 history": "/history",
         "⏸ pause": "/pause",
+        "▶ resume": "/resume",
         "▶️ resume": "/resume",
         "📅 report": "/report",
         "📰 news": "/news",
+        "⚙ leverage": "/leverage",
         "⚙️ leverage": "/leverage",
+        "leverage": "/leverage",
         "🧠 grok audit": "/audit",
         "🤖 fleet health check": "/fleet",
         "💬 ask grok ai": "/grok",
         "🚨 close all": "/closeall",
     }
-    cmd = bmap.get(raw.lower(), parts[0].lower())
+    cmd = bmap.get(norm, parts[0] if parts else "")
 
-    is_command = (raw.lower() in bmap) or raw.startswith("/")
+    is_command = (norm in bmap) or norm.startswith("/")
     if GROK_CHAT_ACTIVE and not is_command:
         await run_grok_chat_turn(raw)
         return
@@ -779,7 +852,7 @@ async def handle_telegram_command(text: str):
     if cmd == "/grok":
         if len(parts) > 1:
             GROK_CHAT_ACTIVE = True
-            await run_grok_chat_turn(" ".join(parts[1:]))
+            await run_grok_chat_turn(" ".join(raw.split()[1:]))
         else:
             GROK_CHAT_ACTIVE = True
             await send_telegram(
@@ -803,7 +876,7 @@ async def handle_telegram_command(text: str):
         await send_telegram("🤖 Checking fleet health across configured Render bots...")
         await send_telegram(await run_fleet_health_check())
     elif cmd == "/propose_pr":
-        goal = " ".join(parts[1:]) if len(parts) > 1 else "Optimise execution safety, logging, and risk controls"
+        goal = " ".join(raw.split()[1:]) if len(parts) > 1 else "Optimise execution safety, logging, and risk controls"
         await send_telegram(f"🛠️ Grok is drafting a GitHub Pull Request for: '{goal}'... (~20s)")
         await send_telegram(await create_grok_pull_request(goal), reply_markup=AUDIT_INLINE_KB)
     elif cmd == "/pause":
@@ -815,7 +888,7 @@ async def handle_telegram_command(text: str):
     elif cmd == "/unblock":
         if len(parts) < 2:
             await send_telegram(f"Blocked coins: {', '.join(sorted(BLOCKED_COINS)) or 'None'}\nUsage: /unblock ZEC or /unblock all")
-        elif parts[1].lower() == "all":
+        elif parts[1] == "all":
             BLOCKED_COINS.clear()
             await send_telegram("✅ Cleared all blocked coins.")
         else:
@@ -827,7 +900,7 @@ async def handle_telegram_command(text: str):
     elif cmd == "/size":
         if len(parts) < 2:
             await send_telegram("Usage: /size 20  or  /size default")
-        elif parts[1].lower() in ("default", "reset", "off"):
+        elif parts[1] in ("default", "reset", "off"):
             OVERRIDE_USD_AMOUNT = None
             await send_telegram("✅ Trade size reset to TradingView JSON default.")
         else:
@@ -842,16 +915,20 @@ async def handle_telegram_command(text: str):
                 await send_telegram("⚠️ Invalid number. Example: /size 20")
     elif cmd == "/leverage":
         if len(parts) == 1:
-            await send_telegram(
-                f"⚙️ SELECT COIN FOR LEVERAGE\nActive Overrides: {format_leverage_summary()}",
-                reply_markup=LEVERAGE_COIN_KB,
+            coins = get_live_alert_coins()
+            prompt_txt = (
+                f"⚙️ SELECT COIN FOR LEVERAGE\nLive Alert Tickers ({len(coins)}): {', '.join(coins)}\nActive Overrides: {format_leverage_summary()}"
+                if coins else
+                "⚙️ SELECT COIN FOR LEVERAGE\nNo live alert tickers detected yet. Once a TradingView alert fires or a position is opened, its ticker button will appear here automatically."
             )
-        elif len(parts) == 2 and parts[1].lower() == "clear":
+            await send_telegram(prompt_txt, reply_markup=build_leverage_coin_kb())
+        elif len(parts) == 2 and parts[1] == "clear":
             LEVERAGE_SETTINGS.clear()
             await send_telegram("🧹 Cleared all custom leverage overrides.")
         elif len(parts) >= 3:
             coin = parts[1].upper()
-            if parts[2].lower() == "clear":
+            ACTIVE_ALERT_COINS[coin] = time.time()
+            if parts[2] == "clear":
                 LEVERAGE_SETTINGS.pop(coin, None)
                 await send_telegram(f"🧹 Cleared leverage override for {coin}.")
             else:
@@ -866,12 +943,16 @@ async def handle_telegram_command(text: str):
                 except Exception as e:
                     await send_telegram(f"❌ Failed to update leverage: {str(e)}")
         else:
-            await send_telegram("Usage: Tap ⚙️ Leverage, or send /leverage LINK 3, or /leverage LINK clear")
+            coins = get_live_alert_coins()
+            await send_telegram(
+                f"⚙️ SELECT COIN FOR LEVERAGE\nLive Alert Tickers ({len(coins)}): {', '.join(coins) or 'None yet'}\nActive Overrides: {format_leverage_summary()}",
+                reply_markup=build_leverage_coin_kb(),
+            )
     elif cmd in ("/start", "/help"):
         await send_telegram(
             "🤖 Webberiski Command Centre + Grok Supervisor Ready!\n\n"
             "Buttons & Commands:\n"
-            "• ⚙️ Leverage (/leverage) — Set per-coin leverage (2x/3x/5x/10x/20x/Clear)\n"
+            "• ⚙️ Leverage (/leverage) — Dynamic coin buttons from live alerts (2x/3x/5x/10x/20x/Clear)\n"
             "• 💬 Ask Grok AI (/grok) — Chat live with Grok in Telegram\n"
             "• 🧠 Grok Audit (/audit) — AI log, code & PnL review + action buttons\n"
             "• 🤖 Fleet Health Check (/fleet) — Multi-bot Render summary\n"
@@ -936,6 +1017,7 @@ async def start_background_services():
 async def execute_trade_task(data: dict):
     try:
         coin = data["coin"].upper()
+        ACTIVE_ALERT_COINS[coin] = time.time()
         position = data["position"].lower()
         usd_amount = OVERRIDE_USD_AMOUNT if OVERRIDE_USD_AMOUNT is not None else float(data["usd_amount"])
         tp_percent = float(data.get("tp_percent", 0))
@@ -1013,6 +1095,7 @@ def health_check():
     return {
         "status": "Bot is awake and running with Grok Supervisor, Native TP/SL & Telegram Command Centre",
         "paused": BOT_PAUSED,
+        "live_alert_coins": get_live_alert_coins(),
         "blocked_coins": sorted(BLOCKED_COINS),
         "leverage_settings": LEVERAGE_SETTINGS,
         "equity_usd": equity,
@@ -1028,7 +1111,9 @@ async def tradingview_webhook(request: Request, background_tasks: BackgroundTask
         background_tasks.add_task(send_telegram, "⚠️ Blocked unauthorized webhook attempt.")
         raise HTTPException(status_code=401, detail="Invalid secret")
 
-    coin = str(data.get("coin", "")).upper()
+    coin = str(data.get("coin", "")).upper().strip()
+    if coin:
+        ACTIVE_ALERT_COINS[coin] = time.time()
     position = str(data.get("position", "")).lower()
     now = time.time()
     key = (coin, position)
