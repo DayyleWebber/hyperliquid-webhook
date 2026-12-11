@@ -303,6 +303,45 @@ async def fetch_recent_render_logs(limit: int = 50) -> str:
     except Exception as e:
         return f"Render log fetch error: {repr(e)}"
 
+def get_local_repo_snapshot() -> str:
+    """Reads live running code directly from the Render container filesystem (plus GitHub API fallback)."""
+    parts = []
+    try:
+        for fname in ("main.py", "requirements.txt"):
+            if os.path.exists(fname):
+                with open(fname, "r", encoding="utf-8") as f:
+                    content = f.read()
+                parts.append(f"--- {fname} ({len(content.splitlines())} lines) ---\n{content}")
+    except Exception as e:
+        parts.append(f"Local file read error: {repr(e)}")
+    return "\n\n".join(parts)
+
+async def fetch_github_repo_files() -> str:
+    """Fetches main.py and requirements.txt via GitHub API if GITHUB_TOKEN is set, or falls back to local container files."""
+    if GITHUB_TOKEN:
+        gh_headers = {
+            "Authorization": f"Bearer {GITHUB_TOKEN}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        repo_api = f"https://api.github.com/repos/{GITHUB_REPO}"
+        fetched = []
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                for fname in ("main.py", "requirements.txt"):
+                    resp = await client.get(f"{repo_api}/contents/{fname}?ref=main", headers=gh_headers)
+                    if resp.status_code == 200:
+                        raw_b64 = resp.json().get("content", "")
+                        decoded = base64.b64decode(raw_b64).decode("utf-8")
+                        fetched.append(f"--- GITHUB {GITHUB_REPO}/{fname} ---\n{decoded}")
+                    else:
+                        fetched.append(f"--- GITHUB {fname}: HTTP {resp.status_code} ---")
+            if fetched:
+                return "\n\n".join(fetched)
+        except Exception as e:
+            return f"GitHub API read error: {repr(e)}\n\n{get_local_repo_snapshot()}"
+    return get_local_repo_snapshot()
+
 async def ask_grok(system_prompt: str, user_prompt: str, history: list[dict] | None = None) -> str:
     if not XAI_API_KEY:
         return "⚠️ XAI_API_KEY is not set in Render Environment Variables."
@@ -340,10 +379,14 @@ async def run_grok_chat_turn(user_text: str):
         except Exception:
             recent_fills = "[]"
 
+        repo_code = await fetch_github_repo_files()
+
         sys_prompt = (
-            "You are Grok AI embedded inside the user's Telegram trading command centre for their Hyperliquid bot (LINK, BNB, ZEC). "
-            "Answer any query—whether about their live account, trading strategy, market conditions, or general topics—clearly and concisely.\n\n"
-            f"{live_status}\nRECENT FILLS: {recent_fills}"
+            f"You are Grok AI embedded inside the user's Telegram trading command centre for their Hyperliquid bot ({GITHUB_REPO}, trading LINK, BNB, ZEC). "
+            "You HAVE direct read access to their live running repository files (`main.py` and `requirements.txt`), live Hyperliquid account state, and recent fills below. "
+            "Use this exact code and account context to answer any questions about how the bot works, bugs, improvements, trading strategy, or general topics clearly and concisely.\n\n"
+            f"{live_status}\nRECENT FILLS: {recent_fills}\n\n"
+            f"REPOSITORY CODE ({GITHUB_REPO}):\n{repo_code[:24000]}"
         )
         reply = await ask_grok(sys_prompt, user_text, history=GROK_CHAT_HISTORY)
         GROK_CHAT_HISTORY.append({"role": "user", "content": user_text})
@@ -368,12 +411,14 @@ async def run_grok_audit() -> str:
     ]
     recent_logs = await fetch_recent_render_logs(50)
     status_snapshot = build_status_report("SNAPSHOT")
+    repo_code = await fetch_github_repo_files()
 
-    sys_prompt = "You are an expert quantitative crypto systems engineer supervising a live Hyperliquid perpetuals bot trading LINK, BNB, and ZEC via TradingView webhooks on FastAPI and Render. Be concise, practical, and direct. Analyse: (1) Server log health and any hidden errors, (2) Per-coin PnL, fee drag, and win/loss ratios, (3) Concrete parameter or code improvements. Format cleanly for Telegram under 2500 characters."
+    sys_prompt = "You are an expert quantitative crypto systems engineer supervising a live Hyperliquid perpetuals bot trading LINK, BNB, and ZEC via TradingView webhooks on FastAPI and Render. You can see the live repo code, fills, and Render logs. Be concise, practical, and direct. Analyse: (1) Server log health and any hidden errors, (2) Per-coin PnL, fee drag, and win/loss ratios, (3) Concrete parameter or code improvements. Format cleanly for Telegram under 2500 characters."
     user_prompt = (
         f"CURRENT ACCOUNT & BOT STATUS:\n{status_snapshot}\n\n"
         f"LAST 30 HYPERLIQUID FILLS:\n{json.dumps(fills_summary)}\n\n"
-        f"RECENT RENDER SERVER LOGS:\n{recent_logs[:3000]}"
+        f"RECENT RENDER SERVER LOGS:\n{recent_logs[:3000]}\n\n"
+        f"LIVE REPO CODE:\n{repo_code[:16000]}"
     )
     analysis = await ask_grok(sys_prompt, user_prompt)
     LAST_AUDIT_SUMMARY = analysis
@@ -594,7 +639,7 @@ async def handle_inline_callback(cb: dict):
         GROK_CHAT_ACTIVE = True
         await send_telegram(
             "💬 GROK AI CHAT ACTIVE\n"
-            "Send any message or question below (or use /grok <question>). I have your live Hyperliquid equity, open positions, paused coins, and recent fills loaded as context.\n"
+            "Send any message or question below (or use /grok <question>). I have your live Hyperliquid equity, open positions, paused coins, recent fills, AND your live repository code (`main.py` & `requirements.txt`) loaded as context.\n"
             "Tap ❌ Exit Grok Chat or any menu button to return to normal mode.",
             reply_markup=GROK_CHAT_INLINE_KB,
         )
@@ -663,7 +708,7 @@ async def handle_telegram_command(text: str):
             GROK_CHAT_ACTIVE = True
             await send_telegram(
                 "💬 GROK AI CHAT ACTIVE\n"
-                "Ask me anything about your bot, positions, strategies, or general topics (or type /grok <question>).\n"
+                "Ask me anything about your bot code, positions, strategies, or general topics (or type /grok <question>).\n"
                 "Tap ❌ Exit Grok Chat or any menu button when you're done.",
                 reply_markup=GROK_CHAT_INLINE_KB,
             )
@@ -676,7 +721,7 @@ async def handle_telegram_command(text: str):
     elif cmd == "/news":
         await send_telegram(await build_news_report(), reply_markup=NEWS_INLINE_KB)
     elif cmd == "/audit":
-        await send_telegram("🧠 Grok is auditing your Hyperliquid fills & Render logs... (~10s)")
+        await send_telegram("🧠 Grok is auditing your Hyperliquid fills, Render logs & repo code... (~10s)")
         await send_telegram(await run_grok_audit(), reply_markup=AUDIT_INLINE_KB)
     elif cmd == "/fleet":
         await send_telegram("🤖 Checking fleet health across configured Render bots...")
@@ -735,7 +780,7 @@ async def handle_telegram_command(text: str):
             "🤖 Webberiski Command Centre + Grok Supervisor Ready!\n\n"
             "Buttons & Commands:\n"
             "• 💬 Ask Grok AI (/grok) — Chat live with Grok in Telegram\n"
-            "• 🧠 Grok Audit (/audit) — AI log & PnL review + action buttons\n"
+            "• 🧠 Grok Audit (/audit) — AI log, code & PnL review + action buttons\n"
             "• 🤖 Fleet Health Check (/fleet) — Multi-bot Render summary\n"
             "• /unblock <COIN|all> — Re-enable a paused coin\n"
             "• /propose_pr <goal> — Draft a GitHub PR for your review\n"
