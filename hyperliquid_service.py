@@ -102,7 +102,6 @@ def get_account_balances(state: dict) -> tuple[float, float]:
     """
     margin_summary = state.get("marginSummary", {})
     perps_equity = float(margin_summary.get("accountValue", 0))
-    # Note: 'withdrawable' is a top-level field on user_state, not inside marginSummary
     perps_withdrawable = float(state.get("withdrawable", margin_summary.get("withdrawable", 0)))
     total_margin_used = float(margin_summary.get("totalMarginUsed", 0))
 
@@ -120,7 +119,6 @@ def get_account_balances(state: dict) -> tuple[float, float]:
     except Exception as e:
         print("Spot user state check error:", repr(e))
 
-    # In Unified Account mode, USDC lives in Spot Clearinghouse and collateralises perps
     if perps_equity == 0 and spot_usdc_total > 0:
         unrealized_pnl = sum(
             float(item.get("position", {}).get("unrealizedPnl", 0))
@@ -141,16 +139,17 @@ def build_scaling_projection() -> str:
     if not fills:
         return "📈 SCALING PROJECTIONS\nInsufficient history for projections."
 
-    cutoff = datetime.now().timestamp() * 1000 - (90 * 86400 * 1000)
-    recent = [f for f in fills if float(f.get("time", 0)) >= cutoff and float(f.get("closedPnl", 0)) != 0]
+    recent = [f for f in fills if float(f.get("closedPnl", 0)) != 0]
     if len(recent) < 5:
         recent = [f for f in fills if float(f.get("closedPnl", 0)) != 0][:30]
 
     if not recent:
-        return "📈 SCALING PROJECTIONS\nNo closed trades in last 3 months."
+        return "📈 SCALING PROJECTIONS\nNo closed trades found."
 
     coin_pnl = {}
-    total_net, wins = 0.0, 0
+    total_net = 0.0
+    wins = 0
+
     for f in recent:
         c = f.get("coin")
         net = float(f.get("closedPnl", 0)) - float(f.get("fee", 0))
@@ -160,40 +159,35 @@ def build_scaling_projection() -> str:
 
     n = len(recent)
     win_rate = wins / n
+    avg_net = total_net / n
 
-    # Scale to $333.33 per signal
-    scale_factor = 333.33 / 50
-    scaled_avg_net = (total_net / n) * scale_factor
+    scale_factor = 333.33 / 50.0
+    scaled_avg_net = avg_net * scale_factor
+
+    monthly_trades = 30
     avg_pct = (scaled_avg_net / 333.33) * 100 if scaled_avg_net else 0
-
-    days = max(30, (datetime.now().timestamp() * 1000 - recent[-1]["time"]) / (86400 * 1000))
-    daily_trades = n / days
-    monthly_trades = daily_trades * 30
 
     proj_30d = 1000 * ((1 + avg_pct / 100) ** monthly_trades) if avg_pct > 0 else 1000
     proj_90d = 1000 * ((1 + avg_pct / 100) ** (monthly_trades * 3)) if avg_pct > 0 else 1000
 
-    # Performance-weighted allocation per signal ($333.33 base)
-    positive_coins = [c for c in coin_pnl if coin_pnl[c] > 0]
-    if not positive_coins:
-        positive_coins = list(coin_pnl.keys())
-
+    positive_coins = [c for c in coin_pnl if coin_pnl[c] > 0] or list(coin_pnl.keys())
     total_pos = sum(abs(coin_pnl.get(c, 0)) for c in positive_coins) or 1
+
     alloc_lines = []
     for c in sorted(positive_coins):
         perf = coin_pnl.get(c, 0.0)
         weight = abs(perf) / total_pos
         pct = max(5, round(weight * 100))
-        dollars_per_signal = round(pct * 3.3333)
+        dollars = round(pct * 3.333)
         scaled_net = perf * scale_factor
-        alloc_lines.append(f"• {c}: {pct}% (~${dollars_per_signal} per signal)  [scaled hist net ${scaled_net:+.2f}]")
+        alloc_lines.append(f"• {c}: {pct}% (~${dollars} per signal)  [scaled hist net ${scaled_net:+.2f}]")
 
     return (
-        f"📈 SCALING PROJECTIONS (last {len(recent)} trades / ~{int(days)} days)\n"
-        f"Win rate: {win_rate*100:.0f}% | Avg net/trade (scaled to $333.33): ${scaled_avg_net:+.2f}\n"
+        f"📈 SCALING PROJECTIONS (last {n} trades)\n"
+        f"Win rate: {win_rate*100:.0f}% | Avg net/trade (scaled): ${scaled_avg_net:+.2f}\n"
         f"$1000 account (3 signals) → 30d est: ${proj_30d:.0f} | 90d est: ${proj_90d:.0f}\n\n"
-        f"💰 RECOMMENDED SIGNAL ALLOCATIONS (performance-weighted, $333.33 base):\n" + "\n".join(alloc_lines) +
-        "\n\n(Allocations adjust automatically as new tickers appear and performance data updates.)"
+        f"💰 RECOMMENDED SIGNAL ALLOCATIONS ($333.33 base):\n" + "\n".join(alloc_lines) +
+        "\n\n(Allocations adjust automatically as new tickers and performance data arrive.)"
     )
 
 
@@ -251,18 +245,15 @@ async def execute_trade_task(data: dict, send_telegram):
             await send_telegram("⚠️ Invalid side in webhook payload.")
             return
 
-        # Apply leverage override if set
         if coin in config.LEVERAGE_SETTINGS:
             try:
                 config.exchange.update_leverage(config.LEVERAGE_SETTINGS[coin], coin, is_cross=True)
             except Exception as e:
                 print(f"Leverage sync warning for {coin}: {e}")
 
-        # Determine size (override or from payload)
         usd_size = config.OVERRIDE_USD_AMOUNT or float(data.get("usd_size", 50))
         px = float(data.get("price", 0)) or None
 
-        # Execute market order
         is_buy = side == "buy"
         result = config.exchange.market_open(coin, is_buy, usd_size, px, reduce_only=False)
 
