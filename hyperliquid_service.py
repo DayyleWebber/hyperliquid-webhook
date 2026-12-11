@@ -151,7 +151,15 @@ def build_history_report() -> str:
         net = pnl - fee
         total_pnl += net
         wins += 1 if net > 0 else 0
-        lines.append(f"• {f.get('coin')} {side} {float(f.get('sz', 0))} @ ${float(f.get('px', 0))} | Net PnL: ${net:+.2f}")
+
+        sz = float(f.get("sz", 0))
+        px = float(f.get("px", 0))
+        entry_value = sz * px
+        pct = (net / entry_value * 100) if entry_value > 0 else 0.0
+
+        lines.append(
+            f"• {f.get('coin')} {side} {sz} @ ${px} | Net PnL: ${net:+.2f} ({pct:+.1f}%)"
+        )
 
     win_rate = f"{(wins / len(closed_fills) * 100):.0f}%"
     return (
