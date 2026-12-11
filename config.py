@@ -58,3 +58,6 @@ LAST_UPDATE_ID: int = 0
 
 RECENT_WEBHOOKS: dict[tuple[str, str], float] = {}
 DUPLICATE_COOLDOWN_SECONDS: float = 15.0
+
+# Optional secondary address for merging historical fills (old wallet)
+HISTORY_ADDRESS = os.environ.get("HISTORY_ADDRESS", "").strip()
