@@ -1,5 +1,7 @@
 import os
 import time
+import json
+import base64
 import asyncio
 import xml.etree.ElementTree as ET
 from datetime import datetime, date
@@ -20,6 +22,14 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 API_EXPIRY_STR = os.environ.get("API_EXPIRY_DATE", "2027-06-06")
 
+# Optional Supervisor & PR Credentials
+XAI_API_KEY = os.environ.get("XAI_API_KEY", "")
+XAI_MODEL = os.environ.get("XAI_MODEL", "grok-4.3")
+RENDER_API_KEY = os.environ.get("RENDER_API_KEY", "")
+RENDER_SERVICE_ID = os.environ.get("RENDER_SERVICE_ID", "")
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
+GITHUB_REPO = os.environ.get("GITHUB_REPO", "DayyleWebber/hyperliquid-webhook")
+
 USE_TESTNET = os.environ.get("USE_TESTNET", "true").lower() == "true"
 BASE_URL = constants.TESTNET_API_URL if USE_TESTNET else constants.MAINNET_API_URL
 
@@ -32,7 +42,6 @@ OVERRIDE_USD_AMOUNT: float | None = None
 LAST_UPDATE_ID = 0
 UK_TZ = ZoneInfo("Europe/London")
 
-# Duplicate webhook guard: tracks (coin, position) -> unix timestamp
 RECENT_WEBHOOKS: dict[tuple[str, str], float] = {}
 DUPLICATE_COOLDOWN_SECONDS = 15.0
 
@@ -41,7 +50,7 @@ MAIN_MENU = {
         [{"text": "📊 Status"}, {"text": "📈 History"}],
         [{"text": "⏸ Pause"}, {"text": "▶️ Resume"}],
         [{"text": "📅 Report"}, {"text": "📰 News"}],
-        [{"text": "🚨 Close All"}],
+        [{"text": "🧠 Grok Audit"}, {"text": "🚨 Close All"}],
     ],
     "resize_keyboard": True,
     "is_persistent": True,
@@ -64,10 +73,15 @@ def tg_url(method: str) -> str:
 async def send_telegram(message: str):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "reply_markup": MAIN_MENU}
+    # Telegram caps messages at 4096 chars
+    chunks = [message[i:i+3900] for i in range(0, len(message), 3900)] or [message]
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            await client.post(tg_url("sendMessage"), json=payload)
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            for idx, chunk in enumerate(chunks):
+                payload = {"chat_id": TELEGRAM_CHAT_ID, "text": chunk}
+                if idx == len(chunks) - 1:
+                    payload["reply_markup"] = MAIN_MENU
+                await client.post(tg_url("sendMessage"), json=payload)
     except Exception as e:
         print("Telegram send error:", repr(e))
 
@@ -186,6 +200,175 @@ async def build_news_report() -> str:
         + "\n".join(selected)
     )
 
+# ==============================================================================
+# GROK SUPERVISOR: LOG CHECKER + STRATEGY AUDITOR + GITHUB DRAFT PR CREATOR
+# ==============================================================================
+async def fetch_recent_render_logs() -> str:
+    if not RENDER_API_KEY or not RENDER_SERVICE_ID:
+        return "Render API credentials not configured."
+    headers = {"Authorization": f"Bearer {RENDER_API_KEY}", "Accept": "application/json"}
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            svc_resp = await client.get(f"https://api.render.com/v1/services/{RENDER_SERVICE_ID}", headers=headers)
+            if svc_resp.status_code != 200:
+                return f"Could not fetch Render service metadata (HTTP {svc_resp.status_code})."
+            owner_id = svc_resp.json().get("ownerId", "")
+            params = {"ownerId": owner_id, "resource": RENDER_SERVICE_ID, "limit": 50, "direction": "backward"}
+            log_resp = await client.get("https://api.render.com/v1/logs", headers=headers, params=params)
+            if log_resp.status_code != 200:
+                return f"Could not fetch Render logs (HTTP {log_resp.status_code})."
+            logs_data = log_resp.json().get("logs", [])
+            lines = [f"[{item.get('timestamp', '')}] {item.get('message', '')}" for item in logs_data]
+            return "\n".join(lines[:40]) if lines else "No recent log lines returned."
+    except Exception as e:
+        return f"Render log fetch error: {repr(e)}"
+
+async def ask_grok(system_prompt: str, user_prompt: str) -> str:
+    if not XAI_API_KEY:
+        return "⚠️ XAI_API_KEY is not set in Render Environment Variables."
+    headers = {"Authorization": f"Bearer {XAI_API_KEY}", "Content-Type": "application/json"}
+    payload = {
+        "model": XAI_MODEL,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.2,
+    }
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        resp = await client.post("https://api.x.ai/v1/chat/completions", headers=headers, json=payload)
+        if resp.status_code != 200:
+            return f"❌ xAI API Error (HTTP {resp.status_code}): {resp.text[:300]}"
+        return resp.json()["choices"][0]["message"]["content"]
+
+async def run_grok_audit() -> str:
+    fills = info.user_fills(MAIN_ADDRESS)[:30]
+    fills_summary = [
+        {
+            "coin": f.get("coin"),
+            "side": f.get("side"),
+            "sz": f.get("sz"),
+            "px": f.get("px"),
+            "closedPnl": f.get("closedPnl"),
+            "fee": f.get("fee"),
+        }
+        for f in fills
+    ]
+    recent_logs = await fetch_recent_render_logs()
+    status_snapshot = build_status_report("SNAPSHOT")
+
+    sys_prompt = (
+        "You are an expert quantitative crypto systems engineer supervising a live Hyperliquid perpetuals bot "
+        "(trading LINK, BNB, ZEC via TradingView webhooks on FastAPI/Render). Be concise, practical, and direct. "
+        "Analyse: (1) Server log health & any hidden errors, (2) Per-coin PnL, fee drag, and win/loss ratios, "
+        "(3) Concrete parameter or code improvements. Format cleanly for Telegram (under 2500 characters)."
+    )
+    user_prompt = (
+        f"CURRENT ACCOUNT & BOT STATUS:\n{status_snapshot}\n\n"
+        f"LAST 30 HYPERLIQUID FILLS:\n{json.dumps(fills_summary)}\n\n"
+        f"RECENT RENDER SERVER LOGS:\n{recent_logs}"
+    )
+    analysis = await ask_grok(sys_prompt, user_prompt)
+    return f"🧠 GROK SUPERVISOR AUDIT\n\n{analysis}"
+
+async def create_grok_pull_request(goal: str = "Optimise execution safety, logging, and risk controls") -> str:
+    if not XAI_API_KEY:
+        return "⚠️ XAI_API_KEY is missing in Render."
+    if not GITHUB_TOKEN:
+        return "⚠️ GITHUB_TOKEN is missing in Render. Add a Fine-Grained GitHub token with Contents + Pull Requests Read/Write access."
+
+    gh_headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    repo_api = f"https://api.github.com/repos/{GITHUB_REPO}"
+
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            # 1. Get main branch SHA & current main.py
+            ref_resp = await client.get(f"{repo_api}/git/ref/heads/main", headers=gh_headers)
+            if ref_resp.status_code != 200:
+                return f"❌ GitHub branch lookup failed (HTTP {ref_resp.status_code}): {ref_resp.text[:200]}"
+            main_sha = ref_resp.json()["object"]["sha"]
+
+            file_resp = await client.get(f"{repo_api}/contents/main.py?ref=main", headers=gh_headers)
+            if file_resp.status_code != 200:
+                return f"❌ Could not read main.py from GitHub (HTTP {file_resp.status_code})."
+            file_json = file_resp.json()
+            file_sha = file_json["sha"]
+            current_code = base64.b64decode(file_json["content"]).decode("utf-8")
+
+            # 2. Ask Grok to produce an improved version + summary
+            fills = info.user_fills(MAIN_ADDRESS)[:20]
+            logs = await fetch_recent_render_logs()
+            sys_prompt = (
+                "You are a senior Python FastAPI & Hyperliquid SDK developer. Review main.py, recent fills, and logs. "
+                "Apply safe, clean improvements matching the user's goal without breaking any existing environment variables, "
+                "Telegram commands, or webhook endpoints. Return ONLY valid JSON with two keys: "
+                ""summary" (short bullet list of changes for the PR description) and "code" (the complete updated main.py)."
+            )
+            user_prompt = (
+                f"GOAL: {goal}\n\nRECENT FILLS: {json.dumps(fills[:15])}\n\n"
+                f"RECENT LOGS:\n{logs[:2500]}\n\nCURRENT main.py:\n{current_code}"
+            )
+            raw_reply = await ask_grok(sys_prompt, user_prompt)
+            cleaned = raw_reply.strip()
+            if cleaned.startswith("```"):
+                cleaned = cleaned.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+            parsed = json.loads(cleaned)
+            new_code = parsed["code"]
+            pr_summary = parsed.get("summary", "Automated code improvement proposed by Grok Supervisor.")
+
+            # 3. Create new branch
+            branch_name = f"grok-improve-{datetime.now(UK_TZ).strftime('%Y%m%d-%H%M%S')}"
+            br_resp = await client.post(
+                f"{repo_api}/git/refs",
+                headers=gh_headers,
+                json={"ref": f"refs/heads/{branch_name}", "sha": main_sha},
+            )
+            if br_resp.status_code not in (200, 201):
+                return f"❌ Failed to create GitHub branch (HTTP {br_resp.status_code}): {br_resp.text[:200]}"
+
+            # 4. Commit updated main.py to the new branch
+            encoded_code = base64.b64encode(new_code.encode("utf-8")).decode("utf-8")
+            put_resp = await client.put(
+                f"{repo_api}/contents/main.py",
+                headers=gh_headers,
+                json={
+                    "message": f"Grok Supervisor: {goal[:60]}",
+                    "content": encoded_code,
+                    "sha": file_sha,
+                    "branch": branch_name,
+                },
+            )
+            if put_resp.status_code not in (200, 201):
+                return f"❌ Failed to commit code to branch (HTTP {put_resp.status_code}): {put_resp.text[:200]}"
+
+            # 5. Open Draft Pull Request
+            pr_resp = await client.post(
+                f"{repo_api}/pulls",
+                headers=gh_headers,
+                json={
+                    "title": f"🧠 Grok Improvement: {goal[:55]}",
+                    "head": branch_name,
+                    "base": "main",
+                    "body": f"### Proposed by Grok Background Supervisor\n\n{pr_summary}\n\n*Review the diff below and tap **Merge pull request** only if you approve.*",
+                    "draft": True,
+                },
+            )
+            if pr_resp.status_code not in (200, 201):
+                return f"❌ Failed to open Pull Request (HTTP {pr_resp.status_code}): {pr_resp.text[:200]}"
+
+            pr_url = pr_resp.json().get("html_url", "")
+            return (
+                f"✅ GROK DRAFT PULL REQUEST CREATED!\n\n"
+                f"{pr_summary}\n\n"
+                f"Review & Merge on GitHub:\n{pr_url}"
+            )
+    except Exception as e:
+        return f"❌ Error creating Grok Pull Request: {repr(e)}"
+
 async def close_all_positions() -> str:
     try:
         for order in info.open_orders(MAIN_ADDRESS):
@@ -211,6 +394,7 @@ async def handle_telegram_command(text: str):
         "▶️ resume": "/resume",
         "📅 report": "/report",
         "📰 news": "/news",
+        "🧠 grok audit": "/audit",
         "🚨 close all": "/closeall",
     }
     cmd = bmap.get(raw.lower(), parts[0].lower())
@@ -223,6 +407,13 @@ async def handle_telegram_command(text: str):
         await send_telegram(build_status_report("📅 08:00 UK ACCOUNT SUMMARY"))
     elif cmd == "/news":
         await send_telegram(await build_news_report())
+    elif cmd == "/audit":
+        await send_telegram("🧠 Grok is auditing your Hyperliquid fills & Render logs... (~10s)")
+        await send_telegram(await run_grok_audit())
+    elif cmd == "/propose_pr":
+        goal = " ".join(parts[1:]) if len(parts) > 1 else "Optimise execution safety, logging, and risk controls"
+        await send_telegram(f"🛠️ Grok is drafting a GitHub Pull Request for: '{goal}'... (~20s)")
+        await send_telegram(await create_grok_pull_request(goal))
     elif cmd == "/pause":
         BOT_PAUSED = True
         await send_telegram("⏸ Bot PAUSED. New entries blocked; exits & native TP/SL remain active.")
@@ -259,7 +450,15 @@ async def handle_telegram_command(text: str):
             except Exception as e:
                 await send_telegram(f"❌ Failed to update leverage: {str(e)}")
     elif cmd in ("/start", "/help"):
-        await send_telegram("🤖 Webberiski Command Centre Ready!\nTap a button below or type:\n/size 20 | /size default\n/leverage LINK 3\n/history | /news | /status")
+        await send_telegram(
+            "🤖 Webberiski Command Centre + Grok Supervisor Ready!\n\n"
+            "Buttons & Commands:\n"
+            "• 🧠 Grok Audit (/audit) — AI log & PnL review\n"
+            "• /propose_pr <goal> — Draft a GitHub PR for your review\n"
+            "• /size 20 | /size default\n"
+            "• /leverage LINK 3\n"
+            "• /history | /news | /status"
+        )
 
 async def telegram_polling_loop():
     global LAST_UPDATE_ID
@@ -275,7 +474,6 @@ async def telegram_polling_loop():
                     if str(msg.get("chat", {}).get("id", "")) == str(TELEGRAM_CHAT_ID) and msg.get("text"):
                         await handle_telegram_command(msg["text"])
         except (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.RemoteProtocolError):
-            # Normal long-poll idle timeout; reconnect cleanly without noisy logs
             await asyncio.sleep(1)
         except Exception as e:
             print("Telegram polling error:", repr(e))
@@ -283,12 +481,19 @@ async def telegram_polling_loop():
 
 async def daily_watchdog_loop():
     last_sent_day = None
+    last_weekly_audit_day = None
     while True:
         try:
             now_uk = datetime.now(UK_TZ)
+            # 08:00 UK Daily Account Summary
             if now_uk.hour == 8 and last_sent_day != now_uk.date():
                 last_sent_day = now_uk.date()
                 await send_telegram(build_status_report("☀️ 08:00 UK DAILY BOT & PNL WATCHDOG"))
+
+            # Sunday 19:00 UK Automatic Background Grok Audit (weekday() == 6 is Sunday)
+            if now_uk.weekday() == 6 and now_uk.hour == 19 and last_weekly_audit_day != now_uk.date() and XAI_API_KEY:
+                last_weekly_audit_day = now_uk.date()
+                await send_telegram(await run_grok_audit())
         except Exception as e:
             print("Watchdog error:", repr(e))
         await asyncio.sleep(60)
@@ -364,10 +569,11 @@ async def execute_trade_task(data: dict):
 @app.get("/")
 def health_check():
     return {
-        "status": "Bot is awake and running with Native TP/SL, Duplicate Guard & Telegram Command Centre",
+        "status": "Bot is awake and running with Grok Supervisor, Native TP/SL & Telegram Command Centre",
         "paused": BOT_PAUSED,
         "override_usd_amount": OVERRIDE_USD_AMOUNT,
         "api_days_remaining": get_days_until_expiry(),
+        "grok_supervisor_enabled": bool(XAI_API_KEY),
     }
 
 @app.post("/webhook")
@@ -382,7 +588,6 @@ async def tradingview_webhook(request: Request, background_tasks: BackgroundTask
     now = time.time()
     key = (coin, position)
 
-    # Ignore identical coin+position retries arriving within 15 seconds
     last_seen = RECENT_WEBHOOKS.get(key, 0.0)
     if coin and position and (now - last_seen) < DUPLICATE_COOLDOWN_SECONDS:
         print(f"Ignored duplicate webhook for {coin} ({position}) within {DUPLICATE_COOLDOWN_SECONDS}s")
