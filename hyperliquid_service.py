@@ -163,12 +163,16 @@ def build_status_report(title: str = "📊 BOT STATUS REPORT") -> str:
     lev_txt = format_leverage_summary()
     detected_txt = ", ".join(get_live_alert_coins()) or "None detected yet"
 
+    # New scaling goal line
+    goal_line = f"🎯 Scaling Goal: ${config.TARGET_TOTAL_EXPOSURE_USD:.0f} total (${config.TARGET_BOT_SHARE * config.TARGET_TOTAL_EXPOSURE_USD:.0f} this bot)"
+
     return (
         f"{title}\nState: {mode} ({net})\nTrade Size: {size_txt}\n"
         f"Live Alert Tickers: {detected_txt}\n"
         f"Leverage Overrides: {lev_txt}\n"
         f"Paused Coins: {blocked_txt}\n"
-        f"Account Equity: ${equity:.2f}\nAvailable Margin: ${withdrawable:.2f}\n\n"
+        f"Account Equity: ${equity:.2f}\nAvailable Margin: ${withdrawable:.2f}\n"
+        f"{goal_line}\n\n"
         f"Open Positions:\n{pos_text}\n\n🔑 API Key Expiry: {expiry_line}"
     )
 
@@ -214,7 +218,7 @@ async def build_news_report() -> str:
     seen_titles = set()
     dynamic_kw = tuple(c.lower() for c in get_live_alert_coins()) + WATCH_KEYWORDS
 
-    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=10.0, follow_deploy=True) as client:
         for source_name, feed_url in NEWS_FEEDS:
             try:
                 resp = await client.get(feed_url, headers={"User-Agent": "Mozilla/5.0"})
