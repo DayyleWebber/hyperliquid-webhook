@@ -95,10 +95,49 @@ def format_leverage_summary() -> str:
     return ", ".join(f"{c}: {lev}x" for c, lev in sorted(config.LEVERAGE_SETTINGS.items()))
 
 
+def get_account_balances(state: dict) -> tuple[float, float]:
+    """
+    Returns (account_equity, available_margin) across both standard Perps Clearinghouse
+    and Unified Account / Spot USDC collateral.
+    """
+    margin_summary = state.get("marginSummary", {})
+    perps_equity = float(margin_summary.get("accountValue", 0))
+    # Note: 'withdrawable' is a top-level field on user_state, not inside marginSummary
+    perps_withdrawable = float(state.get("withdrawable", margin_summary.get("withdrawable", 0)))
+    total_margin_used = float(margin_summary.get("totalMarginUsed", 0))
+
+    spot_usdc_total = 0.0
+    spot_usdc_available = 0.0
+    try:
+        spot_state = config.info.spot_user_state(config.MAIN_ADDRESS)
+        for bal in spot_state.get("balances", []):
+            if str(bal.get("coin", "")).upper() == "USDC":
+                total = float(bal.get("total", 0))
+                hold = float(bal.get("hold", 0))
+                spot_usdc_total = total
+                spot_usdc_available = max(0.0, total - hold)
+                break
+    except Exception as e:
+        print("Spot user state check error:", repr(e))
+
+    # In Unified Account mode, USDC lives in Spot Clearinghouse and collateralises perps
+    if perps_equity == 0 and spot_usdc_total > 0:
+        unrealized_pnl = sum(
+            float(item.get("position", {}).get("unrealizedPnl", 0))
+            for item in state.get("assetPositions", [])
+        )
+        equity = spot_usdc_total + unrealized_pnl
+        available = max(0.0, spot_usdc_available - total_margin_used)
+    else:
+        equity = perps_equity + spot_usdc_total
+        available = perps_withdrawable + spot_usdc_available
+
+    return equity, available
+
+
 def build_status_report(title: str = "📊 BOT STATUS REPORT") -> str:
     state = config.info.user_state(config.MAIN_ADDRESS)
-    equity = float(state.get("marginSummary", {}).get("accountValue", 0))
-    withdrawable = float(state.get("marginSummary", {}).get("withdrawable", 0))
+    equity, withdrawable = get_account_balances(state)
 
     pos_lines = []
     for item in state.get("assetPositions", []):
