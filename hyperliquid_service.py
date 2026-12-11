@@ -1,6 +1,6 @@
 import time
 import xml.etree.ElementTree as ET
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 import httpx
 import config
 
@@ -135,6 +135,60 @@ def get_account_balances(state: dict) -> tuple[float, float]:
     return equity, available
 
 
+def build_scaling_projection() -> str:
+    """Projects $1000 account growth and suggests per-coin allocations using last 3 months (or all) of realized fills."""
+    fills = config.info.user_fills(config.MAIN_ADDRESS)
+    if not fills:
+        return "📈 SCALING PROJECTIONS\nInsufficient history for projections."
+
+    cutoff = datetime.now().timestamp() * 1000 - (90 * 86400 * 1000)
+    recent = [f for f in fills if float(f.get("time", 0)) >= cutoff and float(f.get("closedPnl", 0)) != 0]
+    if len(recent) < 5:
+        recent = [f for f in fills if float(f.get("closedPnl", 0)) != 0][:30]
+
+    if not recent:
+        return "📈 SCALING PROJECTIONS\nNo closed trades in last 3 months."
+
+    coin_pnl = {}
+    total_net, wins = 0.0, 0
+    for f in recent:
+        c = f.get("coin")
+        net = float(f.get("closedPnl", 0)) - float(f.get("fee", 0))
+        total_net += net
+        wins += 1 if net > 0 else 0
+        coin_pnl[c] = coin_pnl.get(c, 0.0) + net
+
+    n = len(recent)
+    win_rate = wins / n
+    avg_net = total_net / n
+    avg_pct = (avg_net / 50) * 100 if avg_net else 0  # assume ~$50 avg entry for rough %
+
+    # Simple compound projection (conservative daily trades = n / days_in_window)
+    days = max(30, (datetime.now().timestamp() * 1000 - recent[-1]["time"]) / (86400 * 1000))
+    daily_trades = n / days
+    monthly_trades = daily_trades * 30
+
+    proj_30d = 1000 * ((1 + avg_pct / 100) ** monthly_trades) if avg_pct > 0 else 1000
+    proj_90d = 1000 * ((1 + avg_pct / 100) ** (monthly_trades * 3)) if avg_pct > 0 else 1000
+
+    # Allocation advice: weight by historical coin performance
+    active = get_live_alert_coins()
+    total_pos = sum(max(0, coin_pnl.get(c, 0)) for c in active) or 1
+    alloc_lines = []
+    for c in active:
+        perf = max(0, coin_pnl.get(c, 0))
+        weight = perf / total_pos
+        suggested_usd = round(50 + weight * 150, 0)  # base $50 + performance tilt
+        alloc_lines.append(f"• {c}: ${suggested_usd:.0f} (hist net ${perf:+.2f})")
+
+    return (
+        f"📈 SCALING PROJECTIONS (last {len(recent)} trades / ~{int(days)} days)\n"
+        f"Win rate: {win_rate*100:.0f}% | Avg net/trade: ${avg_net:+.2f}\n"
+        f"$1000 account → 30d est: ${proj_30d:.0f} | 90d est: ${proj_90d:.0f}\n\n"
+        f"💰 Suggested allocations (performance-weighted):\n" + "\n".join(alloc_lines)
+    )
+
+
 def build_status_report(title: str = "📊 BOT STATUS REPORT") -> str:
     state = config.info.user_state(config.MAIN_ADDRESS)
     equity, withdrawable = get_account_balances(state)
@@ -163,16 +217,15 @@ def build_status_report(title: str = "📊 BOT STATUS REPORT") -> str:
     lev_txt = format_leverage_summary()
     detected_txt = ", ".join(get_live_alert_coins()) or "None detected yet"
 
-    # New scaling goal line
-    goal_line = f"🎯 Scaling Goal: ${config.TARGET_TOTAL_EXPOSURE_USD:.0f} total (${config.TARGET_BOT_SHARE * config.TARGET_TOTAL_EXPOSURE_USD:.0f} this bot)"
+    projection = build_scaling_projection()
 
     return (
         f"{title}\nState: {mode} ({net})\nTrade Size: {size_txt}\n"
         f"Live Alert Tickers: {detected_txt}\n"
         f"Leverage Overrides: {lev_txt}\n"
         f"Paused Coins: {blocked_txt}\n"
-        f"Account Equity: ${equity:.2f}\nAvailable Margin: ${withdrawable:.2f}\n"
-        f"{goal_line}\n\n"
+        f"Account Equity: ${equity:.2f}\nAvailable Margin: ${withdrawable:.2f}\n\n"
+        f"{projection}\n\n"
         f"Open Positions:\n{pos_text}\n\n🔑 API Key Expiry: {expiry_line}"
     )
 
