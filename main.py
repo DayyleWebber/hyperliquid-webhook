@@ -40,6 +40,8 @@ exchange = Exchange(api_wallet, BASE_URL, account_address=MAIN_ADDRESS)
 BOT_PAUSED = False
 OVERRIDE_USD_AMOUNT: float | None = None
 BLOCKED_COINS: set[str] = set()
+LEVERAGE_SETTINGS: dict[str, int] = {}
+SUPPORTED_COINS = ("LINK", "BNB", "ZEC")
 GROK_CHAT_ACTIVE = False
 GROK_CHAT_HISTORY: list[dict] = []
 LAST_AUDIT_SUMMARY: str = ""
@@ -54,12 +56,40 @@ MAIN_MENU = {
         [{"text": "📊 Status"}, {"text": "📈 History"}],
         [{"text": "⏸ Pause"}, {"text": "▶️ Resume"}],
         [{"text": "📅 Report"}, {"text": "📰 News"}],
-        [{"text": "🧠 Grok Audit"}, {"text": "🤖 Fleet Health Check"}],
-        [{"text": "💬 Ask Grok AI"}, {"text": "🚨 Close All"}],
+        [{"text": "⚙️ Leverage"}, {"text": "🧠 Grok Audit"}],
+        [{"text": "🤖 Fleet Health Check"}, {"text": "💬 Ask Grok AI"}],
+        [{"text": "🚨 Close All"}],
     ],
     "resize_keyboard": True,
     "is_persistent": True,
 }
+
+LEVERAGE_COIN_KB = {
+    "inline_keyboard": [
+        [
+            {"text": "LINK", "callback_data": "lev_coin_LINK"},
+            {"text": "BNB", "callback_data": "lev_coin_BNB"},
+            {"text": "ZEC", "callback_data": "lev_coin_ZEC"},
+        ],
+        [{"text": "❌ Cancel", "callback_data": "lev_cancel"}],
+    ]
+}
+
+def build_leverage_value_kb(coin: str) -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "2x", "callback_data": f"lev_set_{coin}_2"},
+                {"text": "3x", "callback_data": f"lev_set_{coin}_3"},
+                {"text": "5x", "callback_data": f"lev_set_{coin}_5"},
+                {"text": "10x", "callback_data": f"lev_set_{coin}_10"},
+            ],
+            [
+                {"text": "🧹 Clear", "callback_data": f"lev_clear_{coin}"},
+                {"text": "⬅️ Back", "callback_data": "lev_back"},
+            ],
+        ]
+    }
 
 AUDIT_INLINE_KB = {
     "inline_keyboard": [
@@ -189,6 +219,11 @@ def get_days_until_expiry() -> int:
     except Exception:
         return -1
 
+def format_leverage_summary() -> str:
+    if not LEVERAGE_SETTINGS:
+        return "Exchange Default (No overrides)"
+    return ", ".join(f"{c}: {lev}x" for c, lev in sorted(LEVERAGE_SETTINGS.items()))
+
 def build_status_report(title: str = "📊 BOT STATUS REPORT") -> str:
     state = info.user_state(MAIN_ADDRESS)
     equity = float(state.get("marginSummary", {}).get("accountValue", 0))
@@ -215,9 +250,11 @@ def build_status_report(title: str = "📊 BOT STATUS REPORT") -> str:
     net = "Testnet" if USE_TESTNET else "Mainnet"
     size_txt = f"${OVERRIDE_USD_AMOUNT:.2f} (Telegram override)" if OVERRIDE_USD_AMOUNT else "TradingView JSON default"
     blocked_txt = ", ".join(sorted(BLOCKED_COINS)) if BLOCKED_COINS else "None"
+    lev_txt = format_leverage_summary()
 
     return (
         f"{title}\nState: {mode} ({net})\nTrade Size: {size_txt}\n"
+        f"Leverage Overrides: {lev_txt}\n"
         f"Paused Coins: {blocked_txt}\n"
         f"Account Equity: ${equity:.2f}\nAvailable Margin: ${withdrawable:.2f}\n\n"
         f"Open Positions:\n{pos_text}\n\n🔑 API Key Expiry: {expiry_line}"
@@ -304,7 +341,6 @@ async def fetch_recent_render_logs(limit: int = 50) -> str:
         return f"Render log fetch error: {repr(e)}"
 
 def get_local_repo_snapshot() -> str:
-    """Reads live running code directly from the Render container filesystem (plus GitHub API fallback)."""
     parts = []
     try:
         for fname in ("main.py", "requirements.txt"):
@@ -317,7 +353,6 @@ def get_local_repo_snapshot() -> str:
     return "\n\n".join(parts)
 
 async def fetch_github_repo_files() -> str:
-    """Fetches main.py and requirements.txt via GitHub API if GITHUB_TOKEN is set, or falls back to local container files."""
     if GITHUB_TOKEN:
         gh_headers = {
             "Authorization": f"Bearer {GITHUB_TOKEN}",
@@ -635,7 +670,53 @@ async def handle_inline_callback(cb: dict):
 
     await answer_callback(cb_id)
 
-    if data == "grok_chat_start":
+    if data.startswith("lev_coin_"):
+        coin = data.replace("lev_coin_", "")
+        current = f"{LEVERAGE_SETTINGS[coin]}x" if coin in LEVERAGE_SETTINGS else "Exchange Default"
+        if message_id:
+            await edit_telegram_message(
+                message_id,
+                f"⚙️ LEVERAGE SETTINGS — {coin}\nCurrent Override: {current}\n\nChoose target leverage (Cross Margin) to apply automatically before every {coin} order:",
+                reply_markup=build_leverage_value_kb(coin),
+            )
+    elif data.startswith("lev_set_"):
+        parts = data.split("_")
+        coin, lev = parts[2], int(parts[3])
+        LEVERAGE_SETTINGS[coin] = lev
+        try:
+            exchange.update_leverage(lev, coin, is_cross=True)
+            sync_note = "Applied immediately on Hyperliquid & saved for all future webhook orders."
+        except Exception as e:
+            sync_note = f"Saved for future webhook orders (live sync note: {e})."
+        if message_id:
+            await edit_telegram_message(
+                message_id,
+                f"✅ {coin} Leverage set to {lev}x (Cross)\n{sync_note}\n\nActive Overrides: {format_leverage_summary()}",
+                reply_markup=LEVERAGE_COIN_KB,
+            )
+    elif data.startswith("lev_clear_"):
+        coin = data.replace("lev_clear_", "")
+        LEVERAGE_SETTINGS.pop(coin, None)
+        if message_id:
+            await edit_telegram_message(
+                message_id,
+                f"🧹 Cleared custom leverage override for {coin}.\n\nActive Overrides: {format_leverage_summary()}",
+                reply_markup=LEVERAGE_COIN_KB,
+            )
+    elif data == "lev_back":
+        if message_id:
+            await edit_telegram_message(
+                message_id,
+                f"⚙️ LEVERAGE CONFIGURATION\nActive Overrides: {format_leverage_summary()}\n\nSelect a coin to set or clear leverage:",
+                reply_markup=LEVERAGE_COIN_KB,
+            )
+    elif data == "lev_cancel":
+        if message_id:
+            await edit_telegram_message(
+                message_id,
+                f"⚙️ Leverage menu closed.\nActive Overrides: {format_leverage_summary()}",
+            )
+    elif data == "grok_chat_start":
         GROK_CHAT_ACTIVE = True
         await send_telegram(
             "💬 GROK AI CHAT ACTIVE\n"
@@ -685,6 +766,7 @@ async def handle_telegram_command(text: str):
         "▶️ resume": "/resume",
         "📅 report": "/report",
         "📰 news": "/news",
+        "⚙️ leverage": "/leverage",
         "🧠 grok audit": "/audit",
         "🤖 fleet health check": "/fleet",
         "💬 ask grok ai": "/grok",
@@ -765,26 +847,43 @@ async def handle_telegram_command(text: str):
             except ValueError:
                 await send_telegram("⚠️ Invalid number. Example: /size 20")
     elif cmd == "/leverage":
-        if len(parts) < 3:
-            await send_telegram("Usage: /leverage LINK 3")
-        else:
+        if len(parts) == 1:
+            await send_telegram(
+                f"⚙️ LEVERAGE CONFIGURATION\nActive Overrides: {format_leverage_summary()}\n\nSelect a coin to set or clear leverage:",
+                reply_markup=LEVERAGE_COIN_KB,
+            )
+        elif len(parts) == 2 and parts[1].lower() == "clear":
+            LEVERAGE_SETTINGS.clear()
+            await send_telegram("🧹 Cleared all custom leverage overrides.")
+        elif len(parts) >= 3:
             coin = parts[1].upper()
-            try:
-                lev = int(parts[2])
-                res = exchange.update_leverage(lev, coin, is_cross=True)
-                await send_telegram(f"⚙️ Updated {coin} leverage to {lev}x (Cross)\nStatus: {res.get('status', 'ok') if isinstance(res, dict) else 'ok'}")
-            except Exception as e:
-                await send_telegram(f"❌ Failed to update leverage: {str(e)}")
+            if parts[2].lower() == "clear":
+                LEVERAGE_SETTINGS.pop(coin, None)
+                await send_telegram(f"🧹 Cleared leverage override for {coin}.")
+            else:
+                try:
+                    lev = int(parts[2])
+                    LEVERAGE_SETTINGS[coin] = lev
+                    res = exchange.update_leverage(lev, coin, is_cross=True)
+                    await send_telegram(
+                        f"⚙️ Updated {coin} leverage to {lev}x (Cross) & saved to LEVERAGE_SETTINGS\n"
+                        f"Status: {res.get('status', 'ok') if isinstance(res, dict) else 'ok'}"
+                    )
+                except Exception as e:
+                    await send_telegram(f"❌ Failed to update leverage: {str(e)}")
+        else:
+            await send_telegram("Usage: Tap ⚙️ Leverage, or send /leverage LINK 3, or /leverage LINK clear")
     elif cmd in ("/start", "/help"):
         await send_telegram(
             "🤖 Webberiski Command Centre + Grok Supervisor Ready!\n\n"
             "Buttons & Commands:\n"
+            "• ⚙️ Leverage (/leverage) — Set per-coin leverage (2x/3x/5x/10x/Clear)\n"
             "• 💬 Ask Grok AI (/grok) — Chat live with Grok in Telegram\n"
             "• 🧠 Grok Audit (/audit) — AI log, code & PnL review + action buttons\n"
             "• 🤖 Fleet Health Check (/fleet) — Multi-bot Render summary\n"
             "• /unblock <COIN|all> — Re-enable a paused coin\n"
             "• /propose_pr <goal> — Draft a GitHub PR for your review\n"
-            "• /size 20 | /size default | /leverage LINK 3"
+            "• /size 20 | /size default"
         )
 
 async def telegram_polling_loop():
@@ -865,6 +964,12 @@ async def execute_trade_task(data: dict):
         cancel_open_orders_for_coin(coin)
         exchange.market_close(coin)
 
+        lev_note = "Default"
+        if coin in LEVERAGE_SETTINGS:
+            target_lev = LEVERAGE_SETTINGS[coin]
+            exchange.update_leverage(target_lev, coin, is_cross=True)
+            lev_note = f"{target_lev}x (Cross)"
+
         live_price = float(info.all_mids()[coin])
         decimals = get_coin_decimals(coin)
         size = round(usd_amount / live_price, decimals)
@@ -899,7 +1004,7 @@ async def execute_trade_task(data: dict):
 
         await send_telegram(
             f"🚀 OPENED {position.upper()} {coin}\n"
-            f"Size: {size} {coin} (~${usd_amount:.2f})\n"
+            f"Size: {size} {coin} (~${usd_amount:.2f}) | Leverage: {lev_note}\n"
             f"Fill Price: ${entry_price}\n"
             f"🎯 Native TP: {tp_text}\n"
             f"🛑 Native SL: {sl_text}"
@@ -915,6 +1020,7 @@ def health_check():
         "status": "Bot is awake and running with Grok Supervisor, Native TP/SL & Telegram Command Centre",
         "paused": BOT_PAUSED,
         "blocked_coins": sorted(BLOCKED_COINS),
+        "leverage_settings": LEVERAGE_SETTINGS,
         "equity_usd": equity,
         "override_usd_amount": OVERRIDE_USD_AMOUNT,
         "api_days_remaining": get_days_until_expiry(),
