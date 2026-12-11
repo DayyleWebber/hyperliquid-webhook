@@ -48,8 +48,12 @@ async def daily_watchdog_loop():
 
 @app.on_event("startup")
 async def start_background_services():
-    asyncio.create_task(telegram_polling_loop())
-    asyncio.create_task(daily_watchdog_loop())
+    try:
+        asyncio.create_task(telegram_polling_loop())
+        asyncio.create_task(daily_watchdog_loop())
+        print("[HEALTH] Startup tasks launched cleanly")
+    except Exception as e:
+        print("[HEALTH] Startup task launch error:", repr(e))
 
 
 @app.get("/")
