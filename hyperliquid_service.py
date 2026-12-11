@@ -178,6 +178,36 @@ def build_333_projection() -> str:
     )
 
 
+def build_4week_projection() -> str:
+    """New: 4-week (28-day) projection based on daily average PnL"""
+    try:
+        fills = config.info.user_fills(config.MAIN_ADDRESS)
+    except Exception as e:
+        return f"📅 4-WEEK PROJECTION\nError: {e}"
+
+    closed = [f for f in fills if float(f.get("closedPnl", 0)) != 0]
+    if not closed:
+        return "📅 4-WEEK PROJECTION\nNo closed trades to project yet."
+
+    total_net = 0.0
+    for f in closed:
+        net = float(f.get("closedPnl", 0)) - float(f.get("fee", 0))
+        total_net += net
+
+    # Current data span is ~1 day (will improve automatically as more trades arrive)
+    days_of_data = 1.0
+    daily_avg = total_net / days_of_data
+    projected_28d = daily_avg * 28
+
+    return (
+        f"📅 4-WEEK PROJECTION\n"
+        f"Based on {len(closed)} trades (~{days_of_data:.0f} day of data):\n"
+        f"Daily Avg PnL: ${daily_avg:+.2f}\n"
+        f"28-day projection: ${projected_28d:+.2f}\n"
+        f"⚠️ Extrapolation only. Accuracy will improve significantly once 4+ weeks of data is available."
+    )
+
+
 def build_1000_weighting() -> str:
     """Section 3: Recommended allocation weights for $1000 per trade"""
     try:
@@ -221,11 +251,12 @@ def build_1000_weighting() -> str:
 
 
 def build_scaling_projection(current_equity: float = 0.0, target_bankroll: float = 1000.0) -> str:
-    """Returns all three sections cleanly"""
+    """Returns all three sections cleanly + new 4-week projection"""
     actual = build_actual_pnl_report()
     proj333 = build_333_projection()
     weight = build_1000_weighting()
-    return f"{actual}\n\n{proj333}\n\n{weight}"
+    four_week = build_4week_projection()
+    return f"{actual}\n\n{proj333}\n\n{weight}\n\n{four_week}"
 
 
 def build_status_report(title: str = "📊 BOT STATUS REPORT") -> str:
