@@ -71,7 +71,6 @@ LEVERAGE_COIN_KB = {
             {"text": "BNB", "callback_data": "lev_coin_BNB"},
             {"text": "ZEC", "callback_data": "lev_coin_ZEC"},
         ],
-        [{"text": "❌ Cancel", "callback_data": "lev_cancel"}],
     ]
 }
 
@@ -83,6 +82,7 @@ def build_leverage_value_kb(coin: str) -> dict:
                 {"text": "3x", "callback_data": f"lev_set_{coin}_3"},
                 {"text": "5x", "callback_data": f"lev_set_{coin}_5"},
                 {"text": "10x", "callback_data": f"lev_set_{coin}_10"},
+                {"text": "20x", "callback_data": f"lev_set_{coin}_20"},
             ],
             [
                 {"text": "🧹 Clear", "callback_data": f"lev_clear_{coin}"},
@@ -676,7 +676,7 @@ async def handle_inline_callback(cb: dict):
         if message_id:
             await edit_telegram_message(
                 message_id,
-                f"⚙️ LEVERAGE SETTINGS — {coin}\nCurrent Override: {current}\n\nChoose target leverage (Cross Margin) to apply automatically before every {coin} order:",
+                f"⚙️ {coin} LEVERAGE\nCurrent: {current}\n\nSelect leverage for {coin}:",
                 reply_markup=build_leverage_value_kb(coin),
             )
     elif data.startswith("lev_set_"):
@@ -707,14 +707,8 @@ async def handle_inline_callback(cb: dict):
         if message_id:
             await edit_telegram_message(
                 message_id,
-                f"⚙️ LEVERAGE CONFIGURATION\nActive Overrides: {format_leverage_summary()}\n\nSelect a coin to set or clear leverage:",
+                f"⚙️ SELECT COIN FOR LEVERAGE\nActive Overrides: {format_leverage_summary()}",
                 reply_markup=LEVERAGE_COIN_KB,
-            )
-    elif data == "lev_cancel":
-        if message_id:
-            await edit_telegram_message(
-                message_id,
-                f"⚙️ Leverage menu closed.\nActive Overrides: {format_leverage_summary()}",
             )
     elif data == "grok_chat_start":
         GROK_CHAT_ACTIVE = True
@@ -849,7 +843,7 @@ async def handle_telegram_command(text: str):
     elif cmd == "/leverage":
         if len(parts) == 1:
             await send_telegram(
-                f"⚙️ LEVERAGE CONFIGURATION\nActive Overrides: {format_leverage_summary()}\n\nSelect a coin to set or clear leverage:",
+                f"⚙️ SELECT COIN FOR LEVERAGE\nActive Overrides: {format_leverage_summary()}",
                 reply_markup=LEVERAGE_COIN_KB,
             )
         elif len(parts) == 2 and parts[1].lower() == "clear":
@@ -877,7 +871,7 @@ async def handle_telegram_command(text: str):
         await send_telegram(
             "🤖 Webberiski Command Centre + Grok Supervisor Ready!\n\n"
             "Buttons & Commands:\n"
-            "• ⚙️ Leverage (/leverage) — Set per-coin leverage (2x/3x/5x/10x/Clear)\n"
+            "• ⚙️ Leverage (/leverage) — Set per-coin leverage (2x/3x/5x/10x/20x/Clear)\n"
             "• 💬 Ask Grok AI (/grok) — Chat live with Grok in Telegram\n"
             "• 🧠 Grok Audit (/audit) — AI log, code & PnL review + action buttons\n"
             "• 🤖 Fleet Health Check (/fleet) — Multi-bot Render summary\n"
