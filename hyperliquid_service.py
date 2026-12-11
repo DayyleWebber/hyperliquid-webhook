@@ -236,3 +236,39 @@ def build_status_report(title: str = "📊 BOT STATUS REPORT") -> str:
         f"{projection}\n\n"
         f"Open Positions:\n{pos_text}\n\n🔑 API Key Expiry: {expiry_line}"
     )
+
+
+async def execute_trade_task(data: dict, send_telegram):
+    """Handles incoming TradingView webhook and executes the trade."""
+    try:
+        coin = str(data.get("coin", "")).upper().strip()
+        if not coin or coin in config.BLOCKED_COINS:
+            await send_telegram(f"⚠️ Trade ignored for {coin or 'unknown'} (blocked or invalid).")
+            return
+
+        side = str(data.get("side", "")).lower()
+        if side not in ("buy", "sell"):
+            await send_telegram("⚠️ Invalid side in webhook payload.")
+            return
+
+        # Apply leverage override if set
+        if coin in config.LEVERAGE_SETTINGS:
+            try:
+                config.exchange.update_leverage(config.LEVERAGE_SETTINGS[coin], coin, is_cross=True)
+            except Exception as e:
+                print(f"Leverage sync warning for {coin}: {e}")
+
+        # Determine size (override or from payload)
+        usd_size = config.OVERRIDE_USD_AMOUNT or float(data.get("usd_size", 50))
+        px = float(data.get("price", 0)) or None
+
+        # Execute market order
+        is_buy = side == "buy"
+        result = config.exchange.market_open(coin, is_buy, usd_size, px, reduce_only=False)
+
+        if result and "filled" in str(result).lower():
+            await send_telegram(f"✅ {side.upper()} {coin} executed (~${usd_size:.2f})")
+        else:
+            await send_telegram(f"⚠️ {side.upper()} {coin} order sent but no fill confirmation.")
+    except Exception as e:
+        await send_telegram(f"❌ Trade execution error for {coin}: {repr(e)}")
