@@ -173,14 +173,14 @@ def build_scaling_projection() -> str:
     proj_30d = 1000 * ((1 + avg_pct / 100) ** monthly_trades) if avg_pct > 0 else 1000
     proj_90d = 1000 * ((1 + avg_pct / 100) ** (monthly_trades * 3)) if avg_pct > 0 else 1000
 
-    # Performance-weighted allocation % (sums to 100%)
-    active = get_live_alert_coins()
-    total_pos = sum(max(0, coin_pnl.get(c, 0)) for c in active) or 1
+    # Performance-weighted allocation % (sums to 100%) - now includes ALL coins with closed trades
+    active = list(dict.fromkeys(get_live_alert_coins() + list(coin_pnl.keys())))
+    total_pos = sum(abs(coin_pnl.get(c, 0)) for c in active) or 1
     alloc_lines = []
     for c in active:
-        perf = max(0, coin_pnl.get(c, 0))
-        weight = perf / total_pos
-        pct = round(weight * 100)
+        perf = coin_pnl.get(c, 0.0)
+        weight = abs(perf) / total_pos
+        pct = max(5, round(weight * 100)) if perf != 0 else 0   # 5% floor for any coin with activity
         scaled_net = perf * scale_factor
         alloc_lines.append(f"• {c}: {pct}% (~${pct*3.33:.0f} on $1000)  [scaled hist net ${scaled_net:+.2f}]")
 
