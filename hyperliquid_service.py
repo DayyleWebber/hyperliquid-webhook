@@ -5,9 +5,9 @@ import httpx
 import config
 
 NEWS_FEEDS = [
-    ("CoinDesk", "https://coindesk.com"),
-    ("Cointelegraph", "https://cointelegraph.com"),
-    ("Decrypt", "https://decrypt.co"),
+    ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
+    ("Cointelegraph", "https://cointelegraph.com/rss"),
+    ("Decrypt", "https://decrypt.co/feed"),
 ]
 
 WATCH_KEYWORDS = (
@@ -28,14 +28,17 @@ def get_live_alert_coins() -> list[str]:
         if sym and sym not in discovered:
             discovered.append(sym)
 
+    # 1. Tickers that have fired live webhooks during this runtime (most recent first)
     for coin, _ts in sorted(config.ACTIVE_ALERT_COINS.items(), key=lambda x: x[1], reverse=True):
         add_coin(coin)
 
+    # 2. Tickers with active leverage overrides or paused states
     for coin in sorted(config.LEVERAGE_SETTINGS.keys()):
         add_coin(coin)
     for coin in sorted(config.BLOCKED_COINS):
         add_coin(coin)
 
+    # 3. Tickers with currently open Hyperliquid positions
     try:
         state = config.info.user_state(config.MAIN_ADDRESS)
         for item in state.get("assetPositions", []):
@@ -45,12 +48,14 @@ def get_live_alert_coins() -> list[str]:
     except Exception as e:
         print("Live position coin discovery error:", repr(e))
 
+    # 4. Tickers seen in recent Hyperliquid fills (survives server restarts automatically)
     try:
         for f in config.info.user_fills(config.MAIN_ADDRESS)[:40]:
             add_coin(f.get("coin"))
     except Exception as e:
         print("Recent fills coin discovery error:", repr(e))
 
+    # 5. Optional seed list via ALERT_COINS env var if set
     for coin in config.INITIAL_COINS:
         add_coin(coin)
 
@@ -253,3 +258,81 @@ async def close_all_positions() -> str:
             if float(pos.get("szi", 0)) != 0:
                 config.exchange.market_close(pos["coin"])
                 closed.append(pos["coin"])
+        return f"🚨 Emergency Close-All executed!\nClosed: {', '.join(closed)}" if closed else "🚨 No open positions found (all open orders cleared)."
+    except Exception as e:
+        return f"❌ Error during Close-All: {str(e)}"
+
+
+async def execute_trade_task(data: dict, notify_fn):
+    try:
+        coin = data["coin"].upper()
+        config.ACTIVE_ALERT_COINS[coin] = time.time()
+        position = data["position"].lower()
+        usd_amount = config.OVERRIDE_USD_AMOUNT if config.OVERRIDE_USD_AMOUNT is not None else float(data["usd_amount"])
+        tp_percent = float(data.get("tp_percent", 0))
+        sl_percent = float(data.get("sl_percent", 0))
+
+        if position == "flat":
+            cancel_open_orders_for_coin(coin)
+            result = config.exchange.market_close(coin)
+            await notify_fn(f"✅ CLOSED {coin} & cleared orders\nStatus: {result.get('status', 'ok') if isinstance(result, dict) else 'ok'}")
+            return
+
+        if config.BOT_PAUSED:
+            await notify_fn(f"⏸ Ignored {position.upper()} {coin} entry because bot is PAUSED.")
+            return
+
+        if coin in config.BLOCKED_COINS:
+            await notify_fn(f"⏸ Ignored {position.upper()} {coin} entry because {coin} is in BLOCKED_COINS. Send /unblock {coin} to re-enable.")
+            return
+
+        cancel_open_orders_for_coin(coin)
+        config.exchange.market_close(coin)
+
+        lev_note = "Default"
+        if coin in config.LEVERAGE_SETTINGS:
+            target_lev = config.LEVERAGE_SETTINGS[coin]
+            config.exchange.update_leverage(target_lev, coin, is_cross=True)
+            lev_note = f"{target_lev}x (Cross)"
+
+        live_price = float(config.info.all_mids()[coin])
+        decimals = get_coin_decimals(coin)
+        size = round(usd_amount / live_price, decimals)
+        if size * live_price < 10.2:
+            size = round(10.5 / live_price, decimals)
+
+        is_buy = (position == "long")
+        result = config.exchange.market_open(coin, is_buy, size, None, 0.01)
+
+        entry_price = live_price
+        try:
+            statuses = result["response"]["data"]["statuses"]
+            if statuses and "filled" in statuses[0]:
+                entry_price = float(statuses[0]["filled"]["avgPx"])
+        except Exception:
+            pass
+
+        tp_text, sl_text = "None", "None"
+        if tp_percent > 0:
+            raw_tp = entry_price * (1 + tp_percent / 100) if is_buy else entry_price * (1 - tp_percent / 100)
+            tp_trig = round_hl_price(raw_tp, decimals)
+            tp_lim = round_hl_price(tp_trig * (0.95 if is_buy else 1.05), decimals)
+            tp_res = config.exchange.order(coin, not is_buy, size, tp_lim, {"trigger": {"triggerPx": tp_trig, "isMarket": True, "tpsl": "tp"}}, reduce_only=True)
+            tp_text = f"${tp_trig} (+{tp_percent}%) -> {tp_res.get('response', {}).get('data', {}).get('statuses', [tp_res])[0]}"
+
+        if sl_percent > 0:
+            raw_sl = entry_price * (1 - sl_percent / 100) if is_buy else entry_price * (1 + sl_percent / 100)
+            sl_trig = round_hl_price(raw_sl, decimals)
+            sl_lim = round_hl_price(sl_trig * (0.95 if is_buy else 1.05), decimals)
+            sl_res = config.exchange.order(coin, not is_buy, size, sl_lim, {"trigger": {"triggerPx": sl_trig, "isMarket": True, "tpsl": "sl"}}, reduce_only=True)
+            sl_text = f"${sl_trig} (-{sl_percent}%) -> {sl_res.get('response', {}).get('data', {}).get('statuses', [sl_res])[0]}"
+
+        await notify_fn(
+            f"🚀 OPENED {position.upper()} {coin}\n"
+            f"Size: {size} {coin} (~${usd_amount:.2f}) | Leverage: {lev_note}\n"
+            f"Fill Price: ${entry_price}\n"
+            f"🎯 Native TP: {tp_text}\n"
+            f"🛑 Native SL: {sl_text}"
+        )
+    except Exception as e:
+        await notify_fn(f"❌ BOT ERROR on {data.get('coin', 'UNKNOWN')}: {str(e)}")
