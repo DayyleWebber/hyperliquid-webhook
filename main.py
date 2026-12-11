@@ -131,6 +131,15 @@ async def send_telegram(message: str, reply_markup: dict | None = None):
     except Exception as e:
         print("Telegram send error:", repr(e))
 
+async def send_typing_action():
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            await client.post(tg_url("sendChatAction"), json={"chat_id": TELEGRAM_CHAT_ID, "action": "typing"})
+    except Exception:
+        pass
+
 async def edit_telegram_message(message_id: int, text: str, reply_markup: dict | None = None):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
@@ -307,11 +316,41 @@ async def ask_grok(system_prompt: str, user_prompt: str, history: list[dict] | N
         "messages": messages,
         "temperature": 0.25,
     }
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        resp = await client.post("https://api.x.ai/v1/chat/completions", headers=headers, json=payload)
-        if resp.status_code != 200:
-            return f"❌ xAI API Error (HTTP {resp.status_code}): {resp.text[:300]}"
-        return resp.json()["choices"][0]["message"]["content"]
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post("https://api.x.ai/v1/chat/completions", headers=headers, json=payload)
+            if resp.status_code != 200:
+                return f"❌ xAI API Error (HTTP {resp.status_code}): {resp.text[:350]}"
+            data = resp.json()
+            return data["choices"][0]["message"]["content"]
+    except Exception as e:
+        return f"❌ Grok request failed: {repr(e)}"
+
+async def run_grok_chat_turn(user_text: str):
+    global GROK_CHAT_HISTORY
+    await send_typing_action()
+    try:
+        try:
+            live_status = build_status_report("LIVE BOT CONTEXT")
+        except Exception as e:
+            live_status = f"Live status unavailable ({repr(e)})"
+
+        try:
+            recent_fills = json.dumps(info.user_fills(MAIN_ADDRESS)[:8])
+        except Exception:
+            recent_fills = "[]"
+
+        sys_prompt = (
+            "You are Grok AI embedded inside the user's Telegram trading command centre for their Hyperliquid bot (LINK, BNB, ZEC). "
+            "Answer any query—whether about their live account, trading strategy, market conditions, or general topics—clearly and concisely.\n\n"
+            f"{live_status}\nRECENT FILLS: {recent_fills}"
+        )
+        reply = await ask_grok(sys_prompt, user_text, history=GROK_CHAT_HISTORY)
+        GROK_CHAT_HISTORY.append({"role": "user", "content": user_text})
+        GROK_CHAT_HISTORY.append({"role": "assistant", "content": reply})
+        await send_telegram(reply, reply_markup=GROK_CHAT_INLINE_KB)
+    except Exception as e:
+        await send_telegram(f"❌ Grok chat error: {repr(e)}", reply_markup=GROK_CHAT_INLINE_KB)
 
 async def run_grok_audit() -> str:
     global LAST_AUDIT_SUMMARY
@@ -555,7 +594,7 @@ async def handle_inline_callback(cb: dict):
         GROK_CHAT_ACTIVE = True
         await send_telegram(
             "💬 GROK AI CHAT ACTIVE\n"
-            "Send any message or question below. I have your live Hyperliquid equity, open positions, paused coins, and recent fills loaded as context.\n"
+            "Send any message or question below (or use /grok <question>). I have your live Hyperliquid equity, open positions, paused coins, and recent fills loaded as context.\n"
             "Tap ❌ Exit Grok Chat or any menu button to return to normal mode.",
             reply_markup=GROK_CHAT_INLINE_KB,
         )
@@ -610,17 +649,7 @@ async def handle_telegram_command(text: str):
 
     is_command = (raw.lower() in bmap) or raw.startswith("/")
     if GROK_CHAT_ACTIVE and not is_command:
-        live_status = build_status_report("LIVE BOT CONTEXT")
-        recent_fills = json.dumps(info.user_fills(MAIN_ADDRESS)[:10])
-        sys_prompt = (
-            "You are Grok AI embedded inside the user's Telegram trading command centre for their Hyperliquid bot (LINK, BNB, ZEC). "
-            "Answer any query—whether about their live account, trading strategy, market conditions, or general topics—clearly and concisely.\n\n"
-            f"{live_status}\nRECENT FILLS: {recent_fills}"
-        )
-        reply = await ask_grok(sys_prompt, raw, history=GROK_CHAT_HISTORY)
-        GROK_CHAT_HISTORY.append({"role": "user", "content": raw})
-        GROK_CHAT_HISTORY.append({"role": "assistant", "content": reply})
-        await send_telegram(reply, reply_markup=GROK_CHAT_INLINE_KB)
+        await run_grok_chat_turn(raw)
         return
 
     if cmd != "/grok":
@@ -628,15 +657,13 @@ async def handle_telegram_command(text: str):
 
     if cmd == "/grok":
         if len(parts) > 1:
-            query = " ".join(parts[1:])
-            live_status = build_status_report("LIVE BOT CONTEXT")
-            reply = await ask_grok(f"You are Grok AI inside the user's Hyperliquid Telegram bot.\n{live_status}", query)
-            await send_telegram(reply, reply_markup=GROK_CHAT_INLINE_KB)
+            GROK_CHAT_ACTIVE = True
+            await run_grok_chat_turn(" ".join(parts[1:]))
         else:
             GROK_CHAT_ACTIVE = True
             await send_telegram(
                 "💬 GROK AI CHAT ACTIVE\n"
-                "Ask me anything about your bot, positions, strategies, or general topics.\n"
+                "Ask me anything about your bot, positions, strategies, or general topics (or type /grok <question>).\n"
                 "Tap ❌ Exit Grok Chat or any menu button when you're done.",
                 reply_markup=GROK_CHAT_INLINE_KB,
             )
