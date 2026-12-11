@@ -243,84 +243,14 @@ async def edit_telegram_message(message_id: int, text: str, reply_markup: dict |
         print("Telegram edit error:", repr(e))
 
 
-async def answer_callback(callback_id: str, text: str = ""):
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            payload = {"callback_query_id": callback_id}
-            if text:
-                payload["text"] = text
-            await client.post(tg_url("answerCallbackQuery"), json=payload)
-    except Exception as e:
-        print("Callback answer error:", repr(e))
-
-
-async def handle_inline_callback(cb: dict):
-    cb_id = cb["id"]
-    data = cb.get("data", "")
-    msg = cb.get("message", {})
-    message_id = msg.get("message_id")
-
-    await answer_callback(cb_id)
-
-    if data.startswith("lev_coin_"):
-        coin = data.replace("lev_coin_", "")
-        current = f"{config.LEVERAGE_SETTINGS[coin]}x" if coin in config.LEVERAGE_SETTINGS else "Exchange Default"
-        if message_id:
-            await edit_telegram_message(
-                message_id,
-                f"⚙️ {coin} LEVERAGE\nCurrent: {current}\n\nSelect leverage for {coin}:",
-                reply_markup=build_leverage_value_kb(coin),
-            )
-    elif data.startswith("lev_set_"):
-        parts = data.split("_")
-        coin, lev = parts[2], int(parts[3])
-        config.LEVERAGE_SETTINGS[coin] = lev
-        try:
-            config.exchange.update_leverage(lev, coin, is_cross=True)
-            sync_note = "Applied immediately on exchange."
-        except Exception as e:
-            sync_note = f"Exchange sync failed: {e}"
-        if message_id:
-            await edit_telegram_message(
-                message_id,
-                f"✅ {coin} leverage set to {lev}x\n{sync_note}",
-                reply_markup=build_leverage_coin_kb(),
-            )
-    elif data == "lev_back":
-        if message_id:
-            await edit_telegram_message(
-                message_id,
-                "⚙️ LEVERAGE SETTINGS\nSelect coin:",
-                reply_markup=build_leverage_coin_kb(),
-            )
-    elif data == "lev_clear_":
-        coin = data.replace("lev_clear_", "")
-        config.LEVERAGE_SETTINGS.pop(coin, None)
-        if message_id:
-            await edit_telegram_message(
-                message_id,
-                f"🧹 Cleared leverage override for {coin}",
-                reply_markup=build_leverage_coin_kb(),
-            )
-    elif data == "chart_refresh":
-        charts = await build_lightweight_charts()
-        if message_id:
-            await edit_telegram_message(message_id, charts, reply_markup=CHART_INLINE_KB)
-    elif data == "status_refresh":
-        report = build_status_report("📊 BOT STATUS REPORT")
-        if message_id:
-            await edit_telegram_message(message_id, report, reply_markup=STATUS_INLINE_KB)
-    elif data == "status_close_worst":
-        result = await close_worst_position()
-        await send_telegram(result)
-    # ... (rest of existing callback handlers remain unchanged)
-
-
 async def send_typing_action():
     if not config.TELEGRAM_BOT_TOKEN or not config.TELEGRAM_CHAT_ID:
         return
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            await client.post(tg_url("sendChatAction"), json={"chat_id": config.TELEGRAM_CHAT_ID, "action": "typing"})
-    except Exception:
-        pass
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            await client.post(
+                tg_url("sendChatAction"),
+                json={"chat_id": config.TELEGRAM_CHAT_ID, "action": "typing"},
+            )
+    except Exception as e:
+        print("Typing action error:", repr(e))
