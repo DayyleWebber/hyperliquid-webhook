@@ -22,7 +22,6 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 API_EXPIRY_STR = os.environ.get("API_EXPIRY_DATE", "2027-06-06")
 
-# Optional Supervisor & PR Credentials
 XAI_API_KEY = os.environ.get("XAI_API_KEY", "")
 XAI_MODEL = os.environ.get("XAI_MODEL", "grok-4.3")
 RENDER_API_KEY = os.environ.get("RENDER_API_KEY", "")
@@ -73,7 +72,6 @@ def tg_url(method: str) -> str:
 async def send_telegram(message: str):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
-    # Telegram caps messages at 4096 chars
     chunks = [message[i:i+3900] for i in range(0, len(message), 3900)] or [message]
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
@@ -200,9 +198,6 @@ async def build_news_report() -> str:
         + "\n".join(selected)
     )
 
-# ==============================================================================
-# GROK SUPERVISOR: LOG CHECKER + STRATEGY AUDITOR + GITHUB DRAFT PR CREATOR
-# ==============================================================================
 async def fetch_recent_render_logs() -> str:
     if not RENDER_API_KEY or not RENDER_SERVICE_ID:
         return "Render API credentials not configured."
@@ -257,12 +252,7 @@ async def run_grok_audit() -> str:
     recent_logs = await fetch_recent_render_logs()
     status_snapshot = build_status_report("SNAPSHOT")
 
-    sys_prompt = (
-        "You are an expert quantitative crypto systems engineer supervising a live Hyperliquid perpetuals bot "
-        "(trading LINK, BNB, ZEC via TradingView webhooks on FastAPI/Render). Be concise, practical, and direct. "
-        "Analyse: (1) Server log health & any hidden errors, (2) Per-coin PnL, fee drag, and win/loss ratios, "
-        "(3) Concrete parameter or code improvements. Format cleanly for Telegram (under 2500 characters)."
-    )
+    sys_prompt = "You are an expert quantitative crypto systems engineer supervising a live Hyperliquid perpetuals bot trading LINK, BNB, and ZEC via TradingView webhooks on FastAPI and Render. Be concise, practical, and direct. Analyse: (1) Server log health and any hidden errors, (2) Per-coin PnL, fee drag, and win/loss ratios, (3) Concrete parameter or code improvements. Format cleanly for Telegram under 2500 characters."
     user_prompt = (
         f"CURRENT ACCOUNT & BOT STATUS:\n{status_snapshot}\n\n"
         f"LAST 30 HYPERLIQUID FILLS:\n{json.dumps(fills_summary)}\n\n"
@@ -275,7 +265,7 @@ async def create_grok_pull_request(goal: str = "Optimise execution safety, loggi
     if not XAI_API_KEY:
         return "⚠️ XAI_API_KEY is missing in Render."
     if not GITHUB_TOKEN:
-        return "⚠️ GITHUB_TOKEN is missing in Render. Add a Fine-Grained GitHub token with Contents + Pull Requests Read/Write access."
+        return "⚠️ GITHUB_TOKEN is missing in Render. Add a Fine-Grained GitHub token with Contents and Pull Requests Read/Write access."
 
     gh_headers = {
         "Authorization": f"Bearer {GITHUB_TOKEN}",
@@ -286,7 +276,6 @@ async def create_grok_pull_request(goal: str = "Optimise execution safety, loggi
 
     try:
         async with httpx.AsyncClient(timeout=45.0) as client:
-            # 1. Get main branch SHA & current main.py
             ref_resp = await client.get(f"{repo_api}/git/ref/heads/main", headers=gh_headers)
             if ref_resp.status_code != 200:
                 return f"❌ GitHub branch lookup failed (HTTP {ref_resp.status_code}): {ref_resp.text[:200]}"
@@ -299,15 +288,9 @@ async def create_grok_pull_request(goal: str = "Optimise execution safety, loggi
             file_sha = file_json["sha"]
             current_code = base64.b64decode(file_json["content"]).decode("utf-8")
 
-            # 2. Ask Grok to produce an improved version + summary
             fills = info.user_fills(MAIN_ADDRESS)[:20]
             logs = await fetch_recent_render_logs()
-            sys_prompt = (
-                "You are a senior Python FastAPI & Hyperliquid SDK developer. Review main.py, recent fills, and logs. "
-                "Apply safe, clean improvements matching the user's goal without breaking any existing environment variables, "
-                "Telegram commands, or webhook endpoints. Return ONLY valid JSON with two keys: "
-                ""summary" (short bullet list of changes for the PR description) and "code" (the complete updated main.py)."
-            )
+            sys_prompt = "You are a senior Python FastAPI and Hyperliquid SDK developer. Review main.py, recent fills, and logs. Apply safe, clean improvements matching the user goal without breaking any existing environment variables, Telegram commands, or webhook endpoints. Return ONLY valid JSON with two keys: summary (short bullet list of changes for the PR description) and code (the complete updated main.py)."
             user_prompt = (
                 f"GOAL: {goal}\n\nRECENT FILLS: {json.dumps(fills[:15])}\n\n"
                 f"RECENT LOGS:\n{logs[:2500]}\n\nCURRENT main.py:\n{current_code}"
@@ -320,7 +303,6 @@ async def create_grok_pull_request(goal: str = "Optimise execution safety, loggi
             new_code = parsed["code"]
             pr_summary = parsed.get("summary", "Automated code improvement proposed by Grok Supervisor.")
 
-            # 3. Create new branch
             branch_name = f"grok-improve-{datetime.now(UK_TZ).strftime('%Y%m%d-%H%M%S')}"
             br_resp = await client.post(
                 f"{repo_api}/git/refs",
@@ -330,7 +312,6 @@ async def create_grok_pull_request(goal: str = "Optimise execution safety, loggi
             if br_resp.status_code not in (200, 201):
                 return f"❌ Failed to create GitHub branch (HTTP {br_resp.status_code}): {br_resp.text[:200]}"
 
-            # 4. Commit updated main.py to the new branch
             encoded_code = base64.b64encode(new_code.encode("utf-8")).decode("utf-8")
             put_resp = await client.put(
                 f"{repo_api}/contents/main.py",
@@ -345,7 +326,6 @@ async def create_grok_pull_request(goal: str = "Optimise execution safety, loggi
             if put_resp.status_code not in (200, 201):
                 return f"❌ Failed to commit code to branch (HTTP {put_resp.status_code}): {put_resp.text[:200]}"
 
-            # 5. Open Draft Pull Request
             pr_resp = await client.post(
                 f"{repo_api}/pulls",
                 headers=gh_headers,
@@ -353,7 +333,7 @@ async def create_grok_pull_request(goal: str = "Optimise execution safety, loggi
                     "title": f"🧠 Grok Improvement: {goal[:55]}",
                     "head": branch_name,
                     "base": "main",
-                    "body": f"### Proposed by Grok Background Supervisor\n\n{pr_summary}\n\n*Review the diff below and tap **Merge pull request** only if you approve.*",
+                    "body": f"### Proposed by Grok Background Supervisor\n\n{pr_summary}\n\n*Review the diff below and tap Merge pull request only if you approve.*",
                     "draft": True,
                 },
             )
@@ -485,12 +465,10 @@ async def daily_watchdog_loop():
     while True:
         try:
             now_uk = datetime.now(UK_TZ)
-            # 08:00 UK Daily Account Summary
             if now_uk.hour == 8 and last_sent_day != now_uk.date():
                 last_sent_day = now_uk.date()
                 await send_telegram(build_status_report("☀️ 08:00 UK DAILY BOT & PNL WATCHDOG"))
 
-            # Sunday 19:00 UK Automatic Background Grok Audit (weekday() == 6 is Sunday)
             if now_uk.weekday() == 6 and now_uk.hour == 19 and last_weekly_audit_day != now_uk.date() and XAI_API_KEY:
                 last_weekly_audit_day = now_uk.date()
                 await send_telegram(await run_grok_audit())
