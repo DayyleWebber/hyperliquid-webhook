@@ -194,7 +194,6 @@ def build_4week_projection() -> str:
         net = float(f.get("closedPnl", 0)) - float(f.get("fee", 0))
         total_net += net
 
-    # Current data span is ~1 day (will improve automatically as more trades arrive)
     days_of_data = 1.0
     daily_avg = total_net / days_of_data
     projected_28d = daily_avg * 28
@@ -230,7 +229,6 @@ def build_1000_weighting() -> str:
         if net > 0:
             coin_stats[c]["wins"] += 1
 
-    # Simple performance score
     scores = {}
     for c, s in coin_stats.items():
         if s["trades"] == 0:
@@ -332,6 +330,49 @@ def build_history_report() -> str:
         f"📈 LAST {len(closed_fills)} CLOSED TRADES\n"
         f"Realised Net PnL: ${total_pnl:+.2f} | Win Rate: {win_rate}\n\n"
         + "\n".join(lines)
+    )
+
+
+def build_weekly_pnl_report() -> str:
+    """Sunday 10:00 UK automated weekly P&L report with per-coin breakdown"""
+    try:
+        fills = config.info.user_fills(config.MAIN_ADDRESS)
+    except Exception as e:
+        return f"📅 WEEKLY P&L REPORT\nError fetching fills: {e}"
+
+    closed = [f for f in fills if float(f.get("closedPnl", 0)) != 0]
+    if not closed:
+        return "📅 WEEKLY P&L REPORT\nNo closed trades this week yet."
+
+    coin_stats = {}
+    for f in closed:
+        c = f.get("coin", "").upper()
+        net = float(f.get("closedPnl", 0)) - float(f.get("fee", 0))
+        side = f.get("side", "")
+        if c not in coin_stats:
+            coin_stats[c] = {"net": 0.0, "trades": 0, "wins": 0, "long_net": 0.0, "short_net": 0.0}
+        coin_stats[c]["net"] += net
+        coin_stats[c]["trades"] += 1
+        if net > 0:
+            coin_stats[c]["wins"] += 1
+        if side == "B":
+            coin_stats[c]["long_net"] += net
+        else:
+            coin_stats[c]["short_net"] += net
+
+    lines = []
+    total_net = 0.0
+    for c, s in sorted(coin_stats.items()):
+        wr = (s["wins"] / s["trades"] * 100) if s["trades"] > 0 else 0
+        total_net += s["net"]
+        lines.append(
+            f"• {c}: ${s['net']:+.2f} | Win Rate: {wr:.0f}% | Long: ${s['long_net']:+.2f} | Short: ${s['short_net']:+.2f}"
+        )
+
+    return (
+        f"📅 WEEKLY P&L REPORT (Sunday 10:00 UK)\n"
+        f"Total Net PnL: ${total_net:+.2f}\n\n" +
+        "\n".join(lines)
     )
 
 
