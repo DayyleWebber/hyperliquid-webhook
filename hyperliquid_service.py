@@ -153,6 +153,30 @@ def build_actual_pnl_report() -> str:
     )
 
 
+def build_333_projection() -> str:
+    """$333 per trade projection section"""
+    try:
+        fills = config.info.user_fills(config.MAIN_ADDRESS)
+    except Exception as e:
+        return f"📊 $333 PER TRADE PROJECTION\nError: {e}"
+
+    closed = [f for f in fills if float(f.get("closedPnl", 0)) != 0]
+    if not closed:
+        return "📊 $333 PER TRADE PROJECTION\nNo closed trades yet."
+
+    total_net = 0.0
+    for f in closed:
+        net = float(f.get("closedPnl", 0)) - float(f.get("fee", 0))
+        total_net += net
+
+    projected = total_net * (333 / 50.80) if total_net != 0 else 0.0
+    return (
+        f"📊 $333 PER TRADE PROJECTION\n"
+        f"If every historical trade was taken at $333:\n"
+        f"Projected Net PnL: ${projected:+.2f}"
+    )
+
+
 def build_1000_weighting() -> str:
     """Section 2: Recommended allocation weights for $1000 per trade"""
     try:
@@ -224,12 +248,13 @@ def build_4week_projection() -> str:
 
 
 def build_scaling_projection(current_equity: float = 0.0, target_bankroll: float = 1000.0) -> str:
-    """Returns updated daily report sections (no $333 projection)"""
+    """Returns updated daily report sections including $333 projection"""
     actual = build_actual_pnl_report()
+    proj333 = build_333_projection()
     weight = build_1000_weighting()
     four_week = build_4week_projection()
     risk = grok_market_risk_check()
-    return f"{actual}\n\n{weight}\n\n{four_week}\n\n{risk}"
+    return f"{actual}\n\n{proj333}\n\n{weight}\n\n{four_week}\n\n{risk}"
 
 
 def build_status_report(title: str = "📊 BOT STATUS REPORT") -> str:
@@ -436,7 +461,7 @@ async def execute_trade_task(data: dict, notify_fn):
             return
 
         if coin in config.BLOCKED_COINS:
-            await notify_fn(f"⏸ Ignored {position.UPPER()} {coin} entry because {coin} is in BLOCKED_COINS. Send /unblock {coin} to re-enable.")
+            await notify_fn(f"⏸ Ignored {position.upper()} {coin} entry because {coin} is in BLOCKED_COINS. Send /unblock {coin} to re-enable.")
             return
 
         cancel_open_orders_for_coin(coin)
