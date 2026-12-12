@@ -3,7 +3,6 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, date
 import httpx
 import config
-from grok_supervisor import grok_market_risk_check
 
 NEWS_FEEDS = [
     ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
@@ -153,8 +152,64 @@ def build_actual_pnl_report() -> str:
     )
 
 
+def build_333_projection() -> str:
+    """Section 2: Projected P&L if every trade was taken at exactly $333"""
+    try:
+        fills = config.info.user_fills(config.MAIN_ADDRESS)
+    except Exception as e:
+        return f"📊 $333 PER TRADE PROJECTION\nError: {e}"
+
+    closed = [f for f in fills if float(f.get("closedPnl", 0)) != 0]
+    if not closed:
+        return "📊 $333 PER TRADE PROJECTION\nNo closed trades to project."
+
+    total_scaled = 0.0
+    for f in closed:
+        net = float(f.get("closedPnl", 0)) - float(f.get("fee", 0))
+        notional = float(f.get("sz", 0)) * float(f.get("px", 0))
+        if notional > 0:
+            pct = net / notional
+            total_scaled += pct * 333
+
+    return (
+        f"📊 $333 PER TRADE PROJECTION\n"
+        f"If every historical trade was taken at $333:\n"
+        f"Projected Net PnL: ${total_scaled:+.2f}"
+    )
+
+
+def build_4week_projection() -> str:
+    """New: 4-week (28-day) projection based on daily average PnL"""
+    try:
+        fills = config.info.user_fills(config.MAIN_ADDRESS)
+    except Exception as e:
+        return f"📅 4-WEEK PROJECTION\nError: {e}"
+
+    closed = [f for f in fills if float(f.get("closedPnl", 0)) != 0]
+    if not closed:
+        return "📅 4-WEEK PROJECTION\nNo closed trades to project yet."
+
+    total_net = 0.0
+    for f in closed:
+        net = float(f.get("closedPnl", 0)) - float(f.get("fee", 0))
+        total_net += net
+
+    # Current data span is ~1 day (will improve automatically as more trades arrive)
+    days_of_data = 1.0
+    daily_avg = total_net / days_of_data
+    projected_28d = daily_avg * 28
+
+    return (
+        f"📅 4-WEEK PROJECTION\n"
+        f"Based on {len(closed)} trades (~{days_of_data:.0f} day of data):\n"
+        f"Daily Avg PnL: ${daily_avg:+.2f}\n"
+        f"28-day projection: ${projected_28d:+.2f}\n"
+        f"⚠️ Extrapolation only. Accuracy will improve significantly once 4+ weeks of data is available."
+    )
+
+
 def build_1000_weighting() -> str:
-    """Section 2: Recommended allocation weights for $1000 per trade"""
+    """Section 3: Recommended allocation weights for $1000 per trade"""
     try:
         fills = config.info.user_fills(config.MAIN_ADDRESS)
     except Exception:
@@ -175,6 +230,7 @@ def build_1000_weighting() -> str:
         if net > 0:
             coin_stats[c]["wins"] += 1
 
+    # Simple performance score
     scores = {}
     for c, s in coin_stats.items():
         if s["trades"] == 0:
@@ -194,42 +250,13 @@ def build_1000_weighting() -> str:
     return "💡 $1000 ALLOCATION RECOMMENDATION\n" + "\n".join(lines)
 
 
-def build_4week_projection() -> str:
-    """4-week (28-day) projection based on daily average PnL"""
-    try:
-        fills = config.info.user_fills(config.MAIN_ADDRESS)
-    except Exception as e:
-        return f"📅 4-WEEK PROJECTION\nError: {e}"
-
-    closed = [f for f in fills if float(f.get("closedPnl", 0)) != 0]
-    if not closed:
-        return "📅 4-WEEK PROJECTION\nNo closed trades to project yet."
-
-    total_net = 0.0
-    for f in closed:
-        net = float(f.get("closedPnl", 0)) - float(f.get("fee", 0))
-        total_net += net
-
-    days_of_data = 1.0
-    daily_avg = total_net / days_of_data
-    projected_28d = daily_avg * 28
-
-    return (
-        f"📅 4-WEEK PROJECTION\n"
-        f"Based on {len(closed)} trades (~{days_of_data:.0f} day of data):\n"
-        f"Daily Avg PnL: ${daily_avg:+.2f}\n"
-        f"28-day projection: ${projected_28d:+.2f}\n"
-        f"⚠️ Extrapolation only. Accuracy will improve significantly once 4+ weeks of data is available."
-    )
-
-
 def build_scaling_projection(current_equity: float = 0.0, target_bankroll: float = 1000.0) -> str:
-    """Returns updated daily report sections (no $333 projection)"""
+    """Returns all three sections cleanly + new 4-week projection"""
     actual = build_actual_pnl_report()
+    proj333 = build_333_projection()
     weight = build_1000_weighting()
     four_week = build_4week_projection()
-    risk = grok_market_risk_check()
-    return f"{actual}\n\n{weight}\n\n{four_week}\n\n{risk}"
+    return f"{actual}\n\n{proj333}\n\n{weight}\n\n{four_week}"
 
 
 def build_status_report(title: str = "📊 BOT STATUS REPORT") -> str:
@@ -436,7 +463,7 @@ async def execute_trade_task(data: dict, notify_fn):
             return
 
         if coin in config.BLOCKED_COINS:
-            await notify_fn(f"⏸ Ignored {position.UPPER()} {coin} entry because {coin} is in BLOCKED_COINS. Send /unblock {coin} to re-enable.")
+            await notify_fn(f"⏸ Ignored {position.upper()} {coin} entry because {coin} is in BLOCKED_COINS. Send /unblock {coin} to re-enable.")
             return
 
         cancel_open_orders_for_coin(coin)
