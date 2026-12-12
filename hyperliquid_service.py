@@ -3,7 +3,6 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, date
 import httpx
 import config
-from grok_supervisor import grok_market_risk_check
 
 NEWS_FEEDS = [
     ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
@@ -249,6 +248,7 @@ def build_4week_projection() -> str:
 
 def build_scaling_projection(current_equity: float = 0.0, target_bankroll: float = 1000.0) -> str:
     """Returns updated daily report sections including $333 projection"""
+    from grok_supervisor import grok_market_risk_check   # <-- lazy import to break circular dependency
     actual = build_actual_pnl_report()
     proj333 = build_333_projection()
     weight = build_1000_weighting()
