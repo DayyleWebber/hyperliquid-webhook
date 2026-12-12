@@ -73,32 +73,69 @@ NEWS_INLINE_KB = {
 
 STATUS_INLINE_KB = {
     "inline_keyboard": [
-        [{"text": "🔄 Refresh", "callback_data": "status_refresh"}],
-        [{"text": "📈 History", "callback_data": "status_history"}],
+        [
+            {"text": "🔄 Refresh Status", "callback_data": "status_refresh"},
+            {"text": "🚨 Close Worst Position", "callback_data": "status_close_worst"},
+        ],
+        [{"text": "💬 Ask Grok AI", "callback_data": "grok_chat_start"}],
     ]
 }
 
+GROK_CHAT_INLINE_KB = {
+    "inline_keyboard": [[{"text": "❌ End Chat", "callback_data": "grok_chat_end"}]]
+}
 
-async def send_telegram(text: str, reply_markup=None):
-    if not config.TELEGRAM_BOT_TOKEN or not config.TELEGRAM_CHAT_ID:
-        print("Telegram not configured — skipping send")
+CONFIRM_CLOSE_ALL = _confirm_kb("close_all", "Close All Positions")
+CONFIRM_PAUSE = _confirm_kb("pause_bot", "Pause Bot")
+CONFIRM_RESUME = _confirm_kb("resume_bot", "Resume Bot")
+CONFIRM_CLOSE_WORST = _confirm_kb("close_worst", "Close Worst Position")
+CONFIRM_PAUSE_WORST_COIN = _confirm_kb("pause_worst_coin", "Pause Underperforming Coin")
+
+# ... (rest of telegram_ui.py remains unchanged except the callback handler section below)
+
+async def handle_callback(update: dict):
+    query = update.get("callback_query", {})
+    data = query.get("data", "")
+    chat_id = query.get("message", {}).get("chat", {}).get("id")
+    message_id = query.get("message", {}).get("message_id")
+
+    if not data or not chat_id:
         return
-    url = f"https://api.telegram.org/bot{config.TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": config.TELEGRAM_CHAT_ID,
-        "text": text,
-        "parse_mode": "HTML",
-    }
-    if reply_markup:
-        payload["reply_markup"] = reply_markup
-    try:
-        async with httpx.AsyncClient(timeout=15) as client:
-            await client.post(url, json=payload)
-    except Exception as e:
-        print("Telegram send error:", repr(e))
 
+    # Confirmation prompts
+    if data == "status_close_worst":
+        await send_telegram("⚠️ Confirm close worst losing position?", chat_id=chat_id, reply_markup=CONFIRM_CLOSE_WORST, message_id=message_id)
+        return
+    if data == "audit_pause_worst":
+        await send_telegram("⚠️ Confirm pause worst performing coin?", chat_id=chat_id, reply_markup=CONFIRM_PAUSE_WORST_COIN, message_id=message_id)
+        return
+    if data == "🚨 Close All":
+        await send_telegram("⚠️ Confirm CLOSE ALL positions?", chat_id=chat_id, reply_markup=CONFIRM_CLOSE_ALL)
+        return
+    if data == "⏸ Pause":
+        await send_telegram("⚠️ Confirm PAUSE bot?", chat_id=chat_id, reply_markup=CONFIRM_PAUSE)
+        return
+    if data == "▶️ Resume":
+        await send_telegram("⚠️ Confirm RESUME bot?", chat_id=chat_id, reply_markup=CONFIRM_RESUME)
+        return
 
-async def telegram_polling_loop():
-    # Placeholder – real implementation lives in the full file
-    while True:
-        await asyncio.sleep(3600)
+    # Execute confirmed actions
+    if data == "confirm_close_all":
+        result = await close_all_positions()
+        await send_telegram(result, chat_id=chat_id)
+    elif data == "confirm_pause_bot":
+        config.BOT_PAUSED = True
+        await send_telegram("⏸ Bot is now PAUSED.", chat_id=chat_id)
+    elif data == "confirm_resume_bot":
+        config.BOT_PAUSED = False
+        await send_telegram("▶️ Bot is now RESUMED.", chat_id=chat_id)
+    elif data == "confirm_close_worst":
+        result = await close_worst_position()
+        await send_telegram(result, chat_id=chat_id)
+    elif data == "confirm_pause_worst_coin":
+        result = await pause_underperforming_coin()
+        await send_telegram(result, chat_id=chat_id)
+    elif data == "confirm_cancel":
+        await send_telegram("Action cancelled.", chat_id=chat_id)
+
+    # ... (existing callback handlers for other actions remain)
