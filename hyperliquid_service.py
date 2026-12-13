@@ -178,33 +178,128 @@ def build_333_projection() -> str:
     )
 
 
-def build_4week_projection() -> str:
-    """New: 4-week (28-day) projection based on daily average PnL"""
-    try:
-        fills = config.info.user_fills(config.MAIN_ADDRESS)
-    except Exception as e:
-        return f"📅 4-WEEK PROJECTION\nError: {e}"
+# Hyperliquid userFills `time` is unix epoch milliseconds.
+_MS_PER_DAY = 24 * 60 * 60 * 1000
+_MIN_PROJECTION_DAYS = 1.0
 
-    closed = [f for f in fills if float(f.get("closedPnl", 0)) != 0]
-    if not closed:
+
+def _fill_number(fill: dict, key: str) -> float:
+    raw = fill.get(key, 0)
+    if raw is None or raw == "":
+        return 0.0
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _is_closing_fill(fill: dict) -> bool:
+    return _fill_number(fill, "closedPnl") != 0.0
+
+
+def _elapsed_days(fills: list[dict]) -> tuple[float, float]:
+    """Return (span_days, days_used) from userFills `time` values.
+
+    days_used is the span from the earliest fill to the latest, floored at
+    1 day so a few hours of history is not treated as a full daily rate.
+    """
+    times: list[float] = []
+    for fill in fills:
+        raw = fill.get("time")
+        if raw is None or raw == "":
+            continue
+        try:
+            times.append(float(raw))
+        except (TypeError, ValueError):
+            continue
+    if len(times) < 2:
+        return 0.0, _MIN_PROJECTION_DAYS
+    span_ms = max(times) - min(times)
+    if span_ms <= 0:
+        return 0.0, _MIN_PROJECTION_DAYS
+    span_days = span_ms / _MS_PER_DAY
+    return span_days, max(_MIN_PROJECTION_DAYS, span_days)
+
+
+def _projection_net_pnl(fills: list[dict]) -> float:
+    """Realized closedPnl minus `fee` on every fill.
+
+    Entry legs have closedPnl == 0 but still pay a fee. `fee` already
+    includes builderFee, so that field is not subtracted again.
+    """
+    return sum(_fill_number(fill, "closedPnl") - _fill_number(fill, "fee") for fill in fills)
+
+
+def _closing_activity_phrase(closing: list[dict]) -> str:
+    """Describe closing fills without calling each partial a separate trade.
+
+    userFills returns one record per fill. Partial fills of one order share
+    `oid` and each have their own `tid`, so len(closing) is a fill count.
+    """
+    count = len(closing)
+    fill_word = "fill" if count == 1 else "fills"
+    phrase = f"{count} closing {fill_word}"
+    seen: set = set()
+    for fill in closing:
+        if "oid" not in fill or fill.get("oid") is None:
+            return phrase
+        seen.add(fill.get("oid"))
+    if len(seen) != count:
+        order_word = "order" if len(seen) == 1 else "orders"
+        phrase = f"{phrase} across {len(seen)} {order_word}"
+    return phrase
+
+
+def _days_of_data_phrase(span_days: float, days_used: float) -> str:
+    if span_days < _MIN_PROJECTION_DAYS:
+        return "1 day of data (1-day floor)"
+    shown = round(days_used, 2)
+    if abs(shown - round(shown)) < 1e-9:
+        n = int(round(shown))
+        unit = "day" if n == 1 else "days"
+        return f"{n} {unit} of data"
+    text = f"{shown:.2f}".rstrip("0").rstrip(".")
+    return f"{text} days of data"
+
+
+def _format_4week_projection(fills) -> str:
+    try:
+        history = list(fills or [])
+    except TypeError:
+        history = []
+
+    closing = [fill for fill in history if _is_closing_fill(fill)]
+    if not closing:
         return "📅 4-WEEK PROJECTION\nNo closed trades to project yet."
 
-    total_net = 0.0
-    for f in closed:
-        net = float(f.get("closedPnl", 0)) - float(f.get("fee", 0))
-        total_net += net
-
-    days_of_data = 1.0
-    daily_avg = total_net / days_of_data
+    total_net = _projection_net_pnl(history)
+    span_days, days_used = _elapsed_days(history)
+    daily_avg = total_net / days_used
     projected_28d = daily_avg * 28
 
     return (
         f"📅 4-WEEK PROJECTION\n"
-        f"Based on {len(closed)} trades (~{days_of_data:.0f} day of data):\n"
+        f"Based on {_closing_activity_phrase(closing)} over {_days_of_data_phrase(span_days, days_used)}:\n"
         f"Daily Avg PnL: ${daily_avg:+.2f}\n"
         f"28-day projection: ${projected_28d:+.2f}\n"
         f"⚠️ Extrapolation only. Accuracy will improve significantly once 4+ weeks of data is available."
     )
+
+
+def build_4week_projection() -> str:
+    """28-day run-rate from realized PnL minus every fill fee.
+
+    Days of data are the span of userFills `time` (unix ms), with a 1-day
+    floor. Entry fees are included here because this figure is an aggregate.
+    build_actual_pnl_report and build_333_projection still attribute exit-leg
+    fees on each closing fill: entry fees do not sit on that fill, and folding
+    them into those per-close lines would need open/close matching.
+    """
+    try:
+        fills = config.info.user_fills(config.MAIN_ADDRESS)
+    except Exception as e:
+        return f"📅 4-WEEK PROJECTION\nError: {e}"
+    return _format_4week_projection(fills)
 
 
 def build_1000_weighting() -> str:
