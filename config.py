@@ -1,9 +1,11 @@
 import os
+import sys
 from zoneinfo import ZoneInfo
 from eth_account import Account
 from hyperliquid.exchange import Exchange
 from hyperliquid.info import Info
 from hyperliquid.utils import constants
+import bot_state
 
 # --- Required Secrets ---
 SECRET_PASSPHRASE = os.environ["WEBHOOK_SECRET"]
@@ -28,10 +30,26 @@ INITIAL_COINS = [c.strip().upper() for c in os.environ.get("ALERT_COINS", "").sp
 USE_TESTNET = os.environ.get("USE_TESTNET", "true").lower() == "true"
 BASE_URL = constants.TESTNET_API_URL if USE_TESTNET else constants.MAINNET_API_URL
 
+
+def _positive_float(name: str, default: float, floor: float) -> float:
+    try:
+        value = float(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(floor, value)
+
+
+# Requests timeout for the Hyperliquid SDK (seconds). Calls are also moved
+# off the asyncio loop; this bounds how long a worker thread waits.
+HL_HTTP_TIMEOUT = _positive_float("HL_HTTP_TIMEOUT", 10.0, 1.0)
+
+# Upper bound for the Telegram /size override. Webhook usd_amount is unchanged.
+MAX_USD_AMOUNT = _positive_float("MAX_USD_AMOUNT", 250.0, 10.5)
+
 # --- Hyperliquid SDK Clients ---
 api_wallet = Account.from_key(API_PRIVATE_KEY)
-info = Info(BASE_URL, skip_ws=True)
-exchange = Exchange(api_wallet, BASE_URL, account_address=MAIN_ADDRESS)
+info = Info(BASE_URL, skip_ws=True, timeout=HL_HTTP_TIMEOUT)
+exchange = Exchange(api_wallet, BASE_URL, account_address=MAIN_ADDRESS, timeout=HL_HTTP_TIMEOUT)
 
 # --- Shared Runtime State ---
 UK_TZ = ZoneInfo("Europe/London")
@@ -41,6 +59,7 @@ REPO_FILES = (
     "hyperliquid_service.py",
     "telegram_ui.py",
     "grok_supervisor.py",
+    "bot_state.py",
     "requirements.txt",
 )
 
@@ -65,3 +84,40 @@ HISTORY_ADDRESS = os.environ.get("HISTORY_ADDRESS", "").strip()
 # --- Scaling Targets (12-month goal) ---
 TARGET_TOTAL_EXPOSURE_USD: float = 1000.0   # Total across all 3 bots
 TARGET_BOT_SHARE: float = 1 / 3             # This bot's portion (adjust as needed)
+
+
+def persist_runtime_state() -> None:
+    """Write pause, blocks, leverage, and size. Failures are logged, not raised."""
+    try:
+        bot_state.save_runtime_state(
+            bot_state.runtime_state_path(),
+            BOT_PAUSED,
+            OVERRIDE_USD_AMOUNT,
+            BLOCKED_COINS,
+            LEVERAGE_SETTINGS,
+        )
+    except Exception as exc:
+        print("State persist error:", repr(exc))
+
+
+def load_runtime_state() -> None:
+    """Restore the last saved runtime state, or the env-var seed when no file exists."""
+    path = bot_state.runtime_state_path()
+    payload = None
+    if os.path.exists(path):
+        try:
+            payload = bot_state.load_runtime_state(path)
+            print(f"Loaded runtime state from {path}")
+        except Exception as exc:
+            print("State load error:", repr(exc))
+    if payload is None and bot_state.env_has_runtime_seed():
+        try:
+            payload = bot_state.seed_from_env()
+            print("Seeded runtime state from environment variables")
+        except Exception as exc:
+            print("State seed error:", repr(exc))
+    if payload:
+        bot_state.apply_payload(sys.modules[__name__], payload)
+
+
+load_runtime_state()
