@@ -52,6 +52,7 @@ def fill(
 
 class FourWeekProjectionTests(unittest.TestCase):
     def setUp(self):
+        hl.clear_account_cache()
         hl.config.info.user_fills.side_effect = None
         hl.config.info.user_fills.return_value = []
 

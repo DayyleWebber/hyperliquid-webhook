@@ -1,7 +1,9 @@
 import os
 import re
 import json
+import time
 import base64
+import asyncio
 from datetime import datetime
 import httpx
 import config
@@ -10,7 +12,12 @@ from hyperliquid_service import (
     get_coin_decimals,
     build_status_report,
     build_news_report,
+    cached_user_fills,
+    cached_user_state,
 )
+
+_REPO_CACHE_TTL = 7 * 60
+_repo_cache: tuple[float, str] | None = None
 
 
 async def fetch_recent_render_logs(limit: int = 50) -> str:
@@ -47,7 +54,16 @@ def get_local_repo_snapshot() -> str:
     return "\n\n".join(parts)
 
 
-async def fetch_github_repo_files() -> str:
+def clear_repo_cache() -> None:
+    global _repo_cache
+    _repo_cache = None
+
+
+def _usable_snapshot(text: str) -> bool:
+    return bool(text) and text.lstrip().startswith("--- ")
+
+
+async def _fetch_github_repo_files() -> str:
     if config.GITHUB_TOKEN:
         gh_headers = {
             "Authorization": f"Bearer {config.GITHUB_TOKEN}",
@@ -69,6 +85,27 @@ async def fetch_github_repo_files() -> str:
         except Exception as e:
             return f"GitHub API read error: {repr(e)}\n\n{get_local_repo_snapshot()}"
     return get_local_repo_snapshot()
+
+
+async def fetch_github_repo_files() -> str:
+    """Repo text for Grok. Prefer the files running on this instance, cached for 7 minutes.
+
+    Auto-deploy is off, so GitHub main can differ from the process that is actually
+    trading. Reading the local checkout avoids six GitHub calls on every chat turn.
+    Opening a pull request still reads and writes GitHub directly.
+    """
+    global _repo_cache
+    now = time.monotonic()
+    if _repo_cache and now - _repo_cache[0] < _REPO_CACHE_TTL:
+        return _repo_cache[1]
+    local = await asyncio.to_thread(get_local_repo_snapshot)
+    if _usable_snapshot(local):
+        _repo_cache = (now, local)
+        return local
+    remote = await _fetch_github_repo_files()
+    if _usable_snapshot(remote):
+        _repo_cache = (now, remote)
+    return remote
 
 
 def resolve_repo_target_path(raw_filename: str) -> str:
@@ -114,18 +151,24 @@ async def run_grok_chat_turn(
 ):
     await send_text_fn("__TYPING__")
     try:
-        try:
-            live_status = build_status_report("LIVE BOT CONTEXT")
-        except Exception as e:
-            live_status = f"Live status unavailable ({repr(e)})"
+        def _live_context() -> tuple[str, str, str]:
+            try:
+                status = build_status_report("LIVE BOT CONTEXT")
+            except Exception as exc:
+                status = f"Live status unavailable ({repr(exc)})"
+            try:
+                fills = json.dumps(cached_user_fills()[:8])
+            except Exception:
+                fills = "[]"
+            try:
+                coins = ", ".join(get_live_alert_coins()) or "none yet"
+            except Exception:
+                coins = "none yet"
+            return status, fills, coins
 
-        try:
-            recent_fills = json.dumps(config.info.user_fills(config.MAIN_ADDRESS)[:8])
-        except Exception:
-            recent_fills = "[]"
+        live_status, recent_fills, active_coins_str = await asyncio.to_thread(_live_context)
 
         repo_code = await fetch_github_repo_files()
-        active_coins_str = ", ".join(get_live_alert_coins()) or "none yet"
 
         sys_prompt = (
             f"You are Grok AI embedded inside the user's Telegram trading command centre for their Hyperliquid bot ({config.GITHUB_REPO}, live alert tickers: {active_coins_str}). "
@@ -252,20 +295,23 @@ async def push_proposed_file_to_github_pr() -> str:
 
 
 async def run_grok_audit() -> str:
-    fills = config.info.user_fills(config.MAIN_ADDRESS)[:30]
-    fills_summary = [
-        {
-            "coin": f.get("coin"),
-            "side": f.get("side"),
-            "sz": f.get("sz"),
-            "px": f.get("px"),
-            "closedPnl": f.get("closedPnl"),
-            "fee": f.get("fee"),
-        }
-        for f in fills
-    ]
+    def _audit_context():
+        fills = cached_user_fills()[:30]
+        fills_summary = [
+            {
+                "coin": f.get("coin"),
+                "side": f.get("side"),
+                "sz": f.get("sz"),
+                "px": f.get("px"),
+                "closedPnl": f.get("closedPnl"),
+                "fee": f.get("fee"),
+            }
+            for f in fills
+        ]
+        return fills_summary, build_status_report("SNAPSHOT")
+
+    fills_summary, status_snapshot = await asyncio.to_thread(_audit_context)
     recent_logs = await fetch_recent_render_logs(50)
-    status_snapshot = build_status_report("SNAPSHOT")
     repo_code = await fetch_github_repo_files()
 
     sys_prompt = "You are an expert quantitative crypto systems engineer supervising a live Hyperliquid perpetuals bot receiving TradingView webhooks on FastAPI and Render. You can see the live repo code, fills, and Render logs. Be concise, practical, and direct. Analyse: (1) Server log health and any hidden errors, (2) Per-coin PnL, fee drag, and win/loss ratios, (3) Concrete parameter or code improvements. Format cleanly for Telegram under 2500 characters."
@@ -288,23 +334,27 @@ async def deep_dive_render_logs() -> str:
 
 
 async def optimise_trade_sizes() -> str:
-    state = config.info.user_state(config.MAIN_ADDRESS)
-    equity = float(state.get("marginSummary", {}).get("accountValue", 0))
-    mids = config.info.all_mids()
-    coins = get_live_alert_coins() or ["LINK", "BNB", "ZEC"]
-    coin_specs = []
-    for c in coins:
-        price = float(mids.get(c, 0))
-        dec = get_coin_decimals(c)
-        min_step = 10 ** (-dec)
-        min_step_usd = round(min_step * price, 4)
-        coin_specs.append({
-            "coin": c,
-            "live_price": price,
-            "szDecimals": dec,
-            "min_step_qty": min_step,
-            "min_step_usd": min_step_usd,
-        })
+    def _specs():
+        state = cached_user_state()
+        equity = float(state.get("marginSummary", {}).get("accountValue", 0))
+        mids = config.info.all_mids()
+        coins = get_live_alert_coins(state=state) or ["LINK", "BNB", "ZEC"]
+        coin_specs = []
+        for c in coins:
+            price = float(mids.get(c, 0))
+            dec = get_coin_decimals(c)
+            min_step = 10 ** (-dec)
+            min_step_usd = round(min_step * price, 4)
+            coin_specs.append({
+                "coin": c,
+                "live_price": price,
+                "szDecimals": dec,
+                "min_step_qty": min_step,
+                "min_step_usd": min_step_usd,
+            })
+        return equity, coin_specs
+
+    equity, coin_specs = await asyncio.to_thread(_specs)
     sys_prompt = "You are a quantitative Hyperliquid execution specialist. Calculate each coin's minimum step value (szDecimals * price) vs current account equity, explain any step-rounding distortion (e.g. minimum order increments forcing oversized positions on small accounts), and recommend exact USD order sizes per coin to minimise fee drag. Keep under 2000 characters."
     user_prompt = f"CURRENT EQUITY: ${equity:.2f}\nCURRENT OVERRIDE: {config.OVERRIDE_USD_AMOUNT}\nCOIN SPECS:\n{json.dumps(coin_specs, indent=2)}"
     advice = await ask_grok(sys_prompt, user_prompt)
@@ -313,7 +363,7 @@ async def optimise_trade_sizes() -> str:
 
 async def grok_market_risk_check() -> str:
     news_digest = await build_news_report()
-    status_snapshot = build_status_report("OPEN POSITIONS")
+    status_snapshot = await asyncio.to_thread(build_status_report, "OPEN POSITIONS")
     sys_prompt = "You are a crypto macro risk analyst. Review the live headlines and the user's open Hyperliquid positions. Answer directly: Are any major macro events (CPI, Fed, SEC, hacks, exploits) happening or imminent today that warrant pausing new entries? Give a clear GO / CAUTION / PAUSE verdict under 1800 characters."
     verdict = await ask_grok(sys_prompt, f"{status_snapshot}\n\n{news_digest}")
     return f"🧠 GROK MARKET RISK CHECK\n\n{verdict}"
@@ -330,7 +380,7 @@ async def run_fleet_health_check() -> str:
             except Exception as e:
                 fleet_data[url] = {"error": str(e)}
 
-    local_status = build_status_report("PRIMARY NODE")
+    local_status = await asyncio.to_thread(build_status_report, "PRIMARY NODE")
     sys_prompt = "You are a multi-bot crypto fleet supervisor. Summarise total equity, paused states, API key expiry countdowns, and combined PnL across all reported Render bot endpoints into a single clean Telegram summary card under 2000 characters."
     summary = await ask_grok(sys_prompt, f"FLEET ENDPOINT RESPONSES:\n{json.dumps(fleet_data, indent=2)}\n\nPRIMARY NODE DETAILS:\n{local_status}")
     return f"🤖 FLEET HEALTH CHECK\n\n{summary}"
@@ -357,7 +407,7 @@ async def create_grok_pull_request(goal: str = "Optimise execution safety, loggi
             main_sha = ref_resp.json()["object"]["sha"]
 
             repo_snapshot = await fetch_github_repo_files()
-            fills = config.info.user_fills(config.MAIN_ADDRESS)[:20]
+            fills = await asyncio.to_thread(lambda: cached_user_fills()[:20])
             logs = await fetch_recent_render_logs(50)
 
             sys_prompt = (
