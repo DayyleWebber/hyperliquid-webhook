@@ -837,8 +837,13 @@ def build_history_report(force: bool = False) -> str:
         entry_value = sz * px
         pct = (net / entry_value * 100) if entry_value > 0 else 0.0
 
+        try:
+            ts = datetime.fromtimestamp(float(f.get("time", 0)) / 1000, config.UK_TZ).strftime("%m/%d %H:%M")
+        except Exception:
+            ts = "??/?? ??:??"
+
         lines.append(
-            f"• {f.get('coin')} {side} {sz} @ ${px} | Net PnL: ${net:+.2f} ({pct:+.1f}%)"
+            f"• {ts} {f.get('coin')} {side} {sz} @ ${px} | Net PnL: ${net:+.2f} ({pct:+.1f}%)"
         )
 
     win_rate = f"{(wins / len(closed_fills) * 100):.0f}%"
